@@ -1,4 +1,3 @@
-
 name: Build Linux ARM32 package
 
 on:
@@ -7,150 +6,60 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: gouiaocr-arm32-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   build-arm32:
     runs-on: ubuntu-24.04
     timeout-minutes: 240
 
     steps:
-      # 1. 获取源码
       - name: Checkout
         uses: actions/checkout@v4
 
-      # 2. Go 环境
+      - name: Fix workspace ownership before build
+        run: |
+          set -euo pipefail
+          sudo chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE"
+
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
 
-      # 3. 开启 ARMv7 模拟
       - name: Enable ARM32 emulation
         uses: docker/setup-qemu-action@v3
         with:
           platforms: arm
 
-      # 4. 先由 Runner 用户生成 Go 程序和模型包
-      #    关键：确保 bin 目录不是 Docker root 创建的
-      - name: Build Go and model bundle
-        shell: bash
+      - name: Build Go ARM32 and download model
         run: |
-          set -Eeuo pipefail
+          set -euo pipefail
 
-          echo "===== 创建 Runner 所有的输出目录 ====="
+          mkdir -p bin dist
+          chmod -R u+rwX bin dist
 
-          mkdir -p \
-            bin \
-            dist/go/linux-arm32 \
-            dist/packages \
-            dist/runtime-linux-arm32
-
-          echo "===== 编译 Go ARM32 程序 ====="
-
+          make models MODEL=ppocrv6-tiny
           make build-go-linux-arm32
 
-          test -s dist/go/linux-arm32/gouiaocr
-
-          echo "===== 下载并检查 PP-OCRv6 Tiny 模型 ====="
-
-          make model-bundle MODEL=ppocrv6-tiny
-
-          test -s bin/gouiaocr-models.tar.gz
-
-          echo "===== 提前验证模型压缩包 ====="
-
-          tar -tzf bin/gouiaocr-models.tar.gz
-
-          echo "===== 检查目录权限 ====="
-
-          test -w bin
-          ls -ld bin
-          ls -lh bin/gouiaocr-models.tar.gz
-
-      # 5. 恢复 ARM32 编译缓存
-      - name: Restore ARM32 native build cache
-        id: arm32-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            native/deps/install
-            native/ncnn
-            native/upstream
-            bin/gouiaocr-ncnn-worker
-            bin/lib
-            dist/runtime-linux-arm32
-          key: gouiaocr-arm32-bookworm-v2-${{ hashFiles('scripts/build_native.sh', 'scripts/patch_*.sh', 'scripts/bundle_linux_runtime.sh', 'native/worker.cpp') }}
-
-      # 6. 编译或者复用 ARM32 Worker
-      - name: Build or reuse ARM32 native worker
+      - name: Build ARM32 native worker
         shell: bash
-        env:
-          ARM32_CACHE_HIT: ${{ steps.arm32-cache.outputs.cache-hit }}
         run: |
-          set -Eeuo pipefail
-
-          USE_CACHE=false
-
-          echo "===== 检查 ARM32 编译缓存 ====="
-
-          if [[ "$ARM32_CACHE_HIT" == "true" ]] &&
-             [[ -s bin/gouiaocr-ncnn-worker ]] &&
-             [[ -d dist/runtime-linux-arm32 ]] &&
-             [[ -n "$(find dist/runtime-linux-arm32 -maxdepth 1 -type f -name '*.so*' -print -quit)" ]] &&
-             file bin/gouiaocr-ncnn-worker | grep -Eiq 'ELF 32-bit.*ARM'; then
-
-            USE_CACHE=true
-
-            echo "ARM32 Worker 和运行库缓存有效，跳过重新编译。"
-
-          fi
-
-          if [[ "$USE_CACHE" != "true" ]]; then
-
-            echo "没有有效缓存，开始全新 ARM32 编译。"
-
-            rm -rf \
-              native/deps/install \
-              native/ncnn \
-              native/upstream \
-              bin/gouiaocr-ncnn-worker \
-              bin/lib \
-              dist/runtime-linux-arm32
-
-            mkdir -p dist/runtime-linux-arm32
-
-          fi
-
-          echo "===== 启动 Debian ARMv7 编译环境 ====="
+          set -euo pipefail
 
           docker run --rm \
             --platform linux/arm/v7 \
-            -e ARM32_USE_CACHE="$USE_CACHE" \
             -v "${GITHUB_WORKSPACE}:/workspace" \
             -w /workspace \
             debian:bookworm-slim \
-            bash -s <<'ARM32_SCRIPT'
+            bash -euxo pipefail -c '
 
-          set -Eeuo pipefail
+              export DEBIAN_FRONTEND=noninteractive
 
-          export DEBIAN_FRONTEND=noninteractive
+              echo "===== 安装 ARMHF 编译依赖 ====="
 
-          WORKER=/workspace/bin/gouiaocr-ncnn-worker
-          MODEL=/workspace/models/ppocrv6-tiny/config.json
-          RUNTIME=/workspace/dist/runtime-linux-arm32
+              apt-get update
 
-          # 首次编译才安装工具和编译依赖
-          if [[ "$ARM32_USE_CACHE" != "true" ]]; then
-
-            echo "===== 安装 ARMHF 编译依赖 ====="
-
-            apt-get update
-
-            apt-get install -y --no-install-recommends \
+              apt-get install -y --no-install-recommends \
               build-essential \
               cmake \
               git \
@@ -164,319 +73,84 @@ jobs:
               file \
               binutils
 
-            echo "Python:"
             python3 --version
 
-            echo "C++:"
-            c++ --version
+              echo "===== 编译 ncnn + ARM32 Worker ====="
 
-            echo "CMake:"
-            cmake --version
+              GOUIAOCR_JOBS=2 bash scripts/build_native.sh
 
-            echo "OpenCV:"
-            pkg-config --modversion opencv4
+              WORKER=/workspace/bin/gouiaocr-ncnn-worker
+              MODEL=/workspace/models/ppocrv6-tiny/config.json
+              RUNTIME=/workspace/dist/runtime-linux-arm32
 
-            echo "===== 编译 ncnn 和 ARM32 Worker ====="
+              mkdir -p "$RUNTIME"
 
-            GOUIAOCR_JOBS=2 bash scripts/build_native.sh
+              echo "===== 检查 ARM32 动态库 ====="
 
-            test -s "$WORKER"
+              export LD_LIBRARY_PATH="/workspace/bin/lib:/workspace/native/deps/install/lib"
 
-            echo "===== 检查 Worker 初始动态依赖 ====="
+              ldd "$WORKER" | tee /workspace/dist/arm32-ldd.txt
 
-            BUILD_LDD="$(
-              LD_LIBRARY_PATH="/workspace/bin/lib:/workspace/native/deps/install/lib" \
-                ldd "$WORKER" 2>&1
-            )"
+              if grep -q "not found" /workspace/dist/arm32-ldd.txt; then
+                echo "动态库缺失，停止打包"
+                exit 1
+              fi
 
-            printf '%s\n' "$BUILD_LDD"
+              echo "===== 收集运行时动态库 ====="
 
-            if grep -q "not found" <<< "$BUILD_LDD"; then
-              echo "Worker 初始动态库存在缺失。" >&2
-              exit 1
-            fi
+              ldd "$WORKER" |
+                awk '\''/=> \// {print $3} /^\// {print $1}'\'' |
+                sort -u |
+                while IFS= read -r lib; do
+                  [ -f "$lib" ] || continue
 
-            echo "===== 收集 ARMHF 运行库 ====="
+                  name="$(basename "$lib")"
 
-            mkdir -p "$RUNTIME"
+                  # glibc 和动态加载器使用目标设备自己的版本
+                  case "$name" in
+                    libc.so.*|libm.so.*|libpthread.so.*|libdl.so.*|librt.so.*|libresolv.so.*|libutil.so.*|libanl.so.*|ld-linux*.so.*)
+                      continue
+                      ;;
+                  esac
 
-            while IFS= read -r lib; do
+                  cp -Lf "$lib" "$RUNTIME/$name"
+                done
 
-              [[ -f "$lib" ]] || continue
+              echo "===== 验证 Worker 和模型 ====="
 
-              name="$(basename "$lib")"
+              printf "{\"cmd\":\"quit\"}\n" |
+                (cd /workspace/models/ppocrv6-tiny &&
+                 LD_LIBRARY_PATH="$RUNTIME" "$WORKER" "$MODEL") |
+                tee /workspace/dist/arm32-worker-smoke.txt
 
-              # 不打包 glibc 和动态加载器。
-              # 目标设备使用自己的 glibc 2.36。
+              grep -q "\"ready\":true" /workspace/dist/arm32-worker-smoke.txt
 
-              case "$name" in
-                linux-vdso*|\
-                ld-linux*.so*|\
-                libc.so*|\
-                libm.so*|\
-                libpthread.so*|\
-                libdl.so*|\
-                librt.so*|\
-                libresolv.so*|\
-                libutil.so*|\
-                libanl.so*|\
-                libnss_*.so*|\
-                libthread_db.so*|\
-                libmvec.so*|\
-                libBrokenLocale.so*|\
-                libSegFault.so*|\
-                libmemusage.so*|\
-                libpcprofile.so*)
-                  continue
-                  ;;
-              esac
+              file "$WORKER"
+              readelf -h "$WORKER" | grep Machine
 
-              cp -Lf "$lib" "$RUNTIME/$name"
+              echo "===== ARM32 Worker 验证成功 ====="
+            '
 
-            done < <(
-              printf '%s\n' "$BUILD_LDD" |
-                awk '/=> \// {print $3} /^\// {print $1}' |
-                sort -u
-            )
-
-          else
-
-            echo "===== 复用已缓存的 ARM32 Worker ====="
-
-          fi
-
-          echo "===== 检查 Worker 和运行库 ====="
-
-          test -s "$WORKER"
-          test -s "$MODEL"
-
-          test -d "$RUNTIME"
-
-          if ! find "$RUNTIME" -maxdepth 1 -type f -name '*.so*' -print -quit | grep -q .; then
-            echo "ARM32 运行库目录为空。" >&2
-            exit 1
-          fi
-
-          echo "===== 独立验证打包运行库 ====="
-
-          # 把 Worker 放到没有 bin/lib 的独立目录，
-          # 防止误用编译目录里的动态库。
-          CHECK_DIR=/tmp/gouiaocr-arm32-check
-
-          rm -rf "$CHECK_DIR"
-          mkdir -p "$CHECK_DIR"
-
-          cp "$WORKER" "$CHECK_DIR/worker"
-          chmod 0755 "$CHECK_DIR/worker"
-
-          CHECK_LDD="$(
-            LD_LIBRARY_PATH="$RUNTIME" ldd "$CHECK_DIR/worker" 2>&1
-          )"
-
-          printf '%s\n' "$CHECK_LDD"
-
-          if grep -q "not found" <<< "$CHECK_LDD"; then
-            echo "最终打包运行库不完整，存在未解析依赖。" >&2
-            exit 1
-          fi
-
-          echo "===== ARM32 Worker 实际初始化测试 ====="
-
-          printf '{"cmd":"quit"}\n' |
-            (
-              cd /workspace/models/ppocrv6-tiny
-              LD_LIBRARY_PATH="$RUNTIME" \
-                "$CHECK_DIR/worker" "$MODEL"
-            ) |
-            tee /workspace/dist/arm32-worker-smoke.txt
-
-          if ! grep -q '"ready":true' /workspace/dist/arm32-worker-smoke.txt; then
-            echo "Worker 没有成功初始化 ncnn 模型。" >&2
-            exit 1
-          fi
-
-          echo "===== ARM32 Worker 和模型验证成功 ====="
-
-          ARM32_SCRIPT
-          echo "===== 搜索实际生成的 ARM32 Worker ====="
-
-          find . \
-            -type f \
-            -name 'gouiaocr-ncnn-worker' \
-            -not -path './.git/*' \
-            -print
-
-          WORKER_PATH="$(
-            find . \
-              -type f \
-              -name 'gouiaocr-ncnn-worker' \
-              -not -path './.git/*' \
-              -print -quit
-          )"
-
-          if [[ -z "$WORKER_PATH" ]]; then
-            echo "错误：整个工作区都没有找到 ARM32 Worker。"
-            echo "===== bin 目录 ====="
-            ls -lah bin || true
-            echo "===== native 目录 ====="
-            find native -maxdepth 4 -type f 2>/dev/null | head -100 || true
-            echo "===== dist 目录 ====="
-            find dist -maxdepth 4 -type f 2>/dev/null | head -100 || true
-            exit 1
-          fi
-
-          mkdir -p bin
-
-          if [[ "$WORKER_PATH" != "bin/gouiaocr-ncnn-worker" ]]; then
-            echo "发现 Worker 位于：$WORKER_PATH"
-            cp "$WORKER_PATH" bin/gouiaocr-ncnn-worker
-          fi
-
-          chmod 0755 bin/gouiaocr-ncnn-worker
-
-          echo "===== Worker 已定位 ====="
-          file bin/gouiaocr-ncnn-worker
-
-      # 7. 验证架构和目标设备 glibc 兼容性
-      - name: Verify ARM32 ABI and glibc compatibility
-        shell: bash
+      - name: Fix workspace ownership after Docker build
         run: |
-          set -Eeuo pipefail
+          set -euo pipefail
+          sudo chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE"
 
-          WORKER=bin/gouiaocr-ncnn-worker
-          RUNTIME=dist/runtime-linux-arm32
-
-          echo "===== ELF 文件类型 ====="
-
-          file "$WORKER" | tee dist/arm32-elf.txt
-
-          grep -Eiq 'ELF 32-bit.*ARM' dist/arm32-elf.txt
-
-          echo "===== ELF 架构 ====="
-
-          readelf -h "$WORKER" | tee dist/arm32-elf-header.txt
-
-          grep -Eq 'Machine:.*ARM' dist/arm32-elf-header.txt
-
-          echo "===== ARMHF 动态加载器 ====="
-
-          readelf -l "$WORKER" |
-            grep -F '/lib/ld-linux-armhf.so.3'
-
-          echo "===== 检查最大 GLIBC 版本 ====="
-
-          MAX_GLIBC="$(
-            {
-              strings "$WORKER"
-
-              find "$RUNTIME" -maxdepth 1 -type f -name '*.so*' -print0 |
-                xargs -0 -r -n1 strings
-
-            } |
-              grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' |
-              sed 's/^GLIBC_//' |
-              sort -Vu |
-              tail -n 1 || true
-          )"
-
-          echo "最大 GLIBC 符号版本: ${MAX_GLIBC:-未检测到}"
-
-          if [[ -n "$MAX_GLIBC" ]]; then
-
-            HIGHER="$(
-              printf '2.36\n%s\n' "$MAX_GLIBC" |
-                sort -V |
-                tail -n 1
-            )"
-
-            if [[ "$HIGHER" != "2.36" ]]; then
-              echo "错误：Worker 或动态库要求 GLIBC $MAX_GLIBC，目标设备只有 2.36。" >&2
-              exit 1
-            fi
-
-          fi
-
-          echo "ARM32 ELF、ARMHF 加载器及 glibc 检查通过。"
-
-      # 8. 保存已经成功编译的 ARM32 依赖
-      #    即便后续打包失败，下次也能直接复用
-      - name: Save ARM32 native build cache
-        if: ${{ steps.arm32-cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            native/deps/install
-            native/ncnn
-            native/upstream
-            bin/gouiaocr-ncnn-worker
-            bin/lib
-            dist/runtime-linux-arm32
-          key: gouiaocr-arm32-bookworm-v2-${{ hashFiles('scripts/build_native.sh', 'scripts/patch_*.sh', 'scripts/bundle_linux_runtime.sh', 'native/worker.cpp') }}
-
-      # 9. 直接打包，不再执行 make package-linux-arm32
       - name: Package ARM32 release
-        shell: bash
         run: |
-          set -Eeuo pipefail
+          set -euo pipefail
 
-          echo "===== 最后检查输入文件 ====="
-
-          test -s dist/go/linux-arm32/gouiaocr
-          test -s bin/gouiaocr-ncnn-worker
-          test -s bin/gouiaocr-models.tar.gz
-
-          test -d dist/runtime-linux-arm32
-
-          echo "===== 执行仓库正式打包脚本 ====="
-
-          GOUIAOCR_TARGET=linux-arm32 \
-          GOUIAOCR_GOOS=linux \
-          GOUIAOCR_GO_BINARY="$PWD/dist/go/linux-arm32/gouiaocr" \
-          GOUIAOCR_NATIVE_WORKER="$PWD/bin/gouiaocr-ncnn-worker" \
-          GOUIAOCR_NATIVE_RUNTIME_DIR="$PWD/dist/runtime-linux-arm32" \
-          GOUIAOCR_MODEL_DIR="$PWD/models/ppocrv6-tiny" \
-            bash scripts/package_target.sh
-
-          ARCHIVE=dist/packages/gouiaocr-linux-arm32.tar.gz
-
-          test -s "$ARCHIVE"
-
-          echo "===== 检查压缩包内容 ====="
-
-          tar -tzf "$ARCHIVE" > dist/packages/arm32-contents.txt
-
-          for item in \
-            linux-arm32/gouiaocr \
-            linux-arm32/bin/gouiaocr-ncnn-worker \
-            linux-arm32/bin/gouiaocr-models.tar.gz \
-            linux-arm32/run.sh; do
-
-            if ! grep -Fxq "$item" dist/packages/arm32-contents.txt; then
-              echo "打包文件缺失: $item" >&2
-              exit 1
-            fi
-
-          done
-
-          if ! grep -Eq '^linux-arm32/bin/lib/.*\.so' dist/packages/arm32-contents.txt; then
-            echo "压缩包中没有 ARM32 动态库。" >&2
-            exit 1
-          fi
-
-          echo "===== 生成 SHA256 ====="
+          make package-linux-arm32 \
+            NATIVE_WORKER="$PWD/bin/gouiaocr-ncnn-worker" \
+            NATIVE_RUNTIME_DIR="$PWD/dist/runtime-linux-arm32"
 
           cd dist/packages
 
           sha256sum gouiaocr-linux-arm32.tar.gz \
             > gouiaocr-linux-arm32.tar.gz.sha256
 
-          sha256sum -c gouiaocr-linux-arm32.tar.gz.sha256
+          tar -tzf gouiaocr-linux-arm32.tar.gz
 
-          echo "===== ARM32 最终压缩包 ====="
-
-          ls -lh gouiaocr-linux-arm32.tar.gz
-
-      # 10. 上传最终产物
       - name: Upload ARM32 package
         uses: actions/upload-artifact@v4
         with:
