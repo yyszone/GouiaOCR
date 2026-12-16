@@ -148,7 +148,7 @@ func New(cfg Config) (*Engine, error) {
 
 	cmd := exec.Command(workerPath, tempConfig)
 	cmd.Dir = modelDir
-	cmd.Stderr = os.Stderr
+	cmd.Stderr = io.Discard
 	if os.PathSeparator != '\\' {
 		libDir := filepath.Join(filepath.Dir(workerPath), "lib")
 		if st, statErr := os.Stat(libDir); statErr == nil && st.IsDir() {
