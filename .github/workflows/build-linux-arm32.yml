@@ -53,17 +53,20 @@ jobs:
               apt-get update
 
               apt-get install -y --no-install-recommends \
-                build-essential \
-                cmake \
-                git \
-                curl \
-                ca-certificates \
-                pkg-config \
-                libopencv-dev \
-                libomp-dev \
-                perl \
-                file \
-                binutils
+              build-essential \
+              cmake \
+              git \
+              curl \
+              ca-certificates \
+              pkg-config \
+              libopencv-dev \
+              libomp-dev \
+              perl \
+              python3 \
+              file \
+              binutils
+
+            python3 --version
 
               echo "===== 编译 ncnn + ARM32 Worker ====="
 
