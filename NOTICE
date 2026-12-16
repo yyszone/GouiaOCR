@@ -1,0 +1,10 @@
+GouiaOCR
+Go front end and persistent ncnn worker wrapper.
+
+The C++ model implementation is fetched at build time from:
+https://github.com/Avafly/PaddleOCR-ncnn-CPP (MIT, tag v0.3.1)
+
+The inference engine is fetched at build time from:
+https://github.com/Tencent/ncnn (BSD-3-Clause, tag 20261020)
+
+See THIRD_PARTY.md and the upstream repositories for complete license notices.

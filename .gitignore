@@ -1,0 +1,68 @@
+# Go build outputs
+/bin/
+/dist/
+/build/
+*.exe
+*.dll
+*.so
+*.so.*
+*.a
+*.o
+*.obj
+
+# Downloaded third-party source/build trees and native runtime dependencies
+/native/ncnn/
+/native/upstream/
+/native/deps/
+/native/out/
+/native/build/
+/native/**/build-*/
+
+# Python environments and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Model files: commit configs/metadata, keep large weights out of Git
+/models/*
+!/models/README.md
+!/models/.gitkeep
+!/models/*/
+!/models/*/config.json
+!/models/*/*.param
+!/models/*/dict.txt
+!/models/*/README.md
+/models/*/*.bin
+/models/*/*.onnx
+/models/*/*.pdmodel
+/models/*/*.pdiparams
+
+# Private test data and generated reports (keep benchmark scripts tracked)
+/bench/images/
+/bench/ground-truth/*.txt
+/bench/results/
+/bench/memory-results/
+/bench/single-results/
+/bench/compare-results*.json
+/bench/*-results*.json
+/bench/*.jsonl
+
+# Download caches and temporary reports
+.cache/
+*.log
+*.tmp
+*.bak
+*.swp
+*.swo
+
+# Editors / OS
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

@@ -1,0 +1,381 @@
+# GouiaOCR
+
+**Go + ncnn + PP-OCRv6 Tiny 的轻量中文 OCR。** 目标是替代 `pytesseract/Tesseract`，而不是封装或调用它。
+
+运行时不依赖 Python、Tesseract、pytesseract 或 ONNX Runtime。Go SDK 启动一个常驻 C++ ncnn worker，模型只初始化一次；图片通过二进制 stdin/stdout 协议传输，不写临时图片文件，也不会每张图片重新启动推理进程。
+
+当前默认配置面向 CPU 和小内存设备：单线程、单请求、关闭方向分类器、检测长边 512、逐个文字区域识别、低内存 ncnn 选项。实际参数可在各自模型目录的 `config.json` 中调整。
+
+## 当前实测基线
+
+以下数据来自本项目维护者在 WSL 上使用同一批 **100 张图片**测得，双方均预热后各执行 3 轮，取中位数；GouiaOCR 1 个 ncnn 线程，Tesseract 限制为 1 个 OpenMP 线程。它是这台测试机的实测，不代表所有 CPU/机顶盒，也不代表识别准确率：
+
+| 指标 | GouiaOCR ncnn | pytesseract + Tesseract | GouiaOCR 相对表现 |
+|---|---:|---:|---:|
+| 100 张总耗时 | **6.566 s** | 12.863 s | **约 1.96 倍快** |
+| CPU 总时间（采样） | **6.74 s** | 11.10 s | **约少 39%** |
+| 进程树峰值 PSS（采样） | **90.27 MiB** | 94.39 MiB | **约少 4.4%** |
+
+PSS 是 Linux `/proc` 采样值，不是硬件级瞬时峰值。单张 `gt_9908.jpg` 的一次对比为 GouiaOCR 112.8 ms、Tesseract 168 ms；但该轮次曾混用 RSS fallback/PSS，不能用来下内存结论。该图的人工答案是 `堂县唐中括诊所`，GouiaOCR 输出 `堂县唐中括诊所\nH\n封保威`，说明主体文字识别正确但还有额外误检。**速度领先不代表准确率已经全面领先；准确率请用自己的标准答案集测 CER。**
+
+## 主要功能
+
+- Go SDK：`New`、`NewDefault`、`RecognizeBytes`、`RecognizeFile`、`RecognizeReader`、`Close`。
+- 简单文本接口：`RecognizeText`、`RecognizeFileText`。
+- 结果同时包含 `Text/AllText`、`Lines`、`Regions`、置信度和坐标框。
+- 原生 worker 常驻，det/rec 模型初始化一次并重复使用。
+- CLI：单图、目录、JSON、兼容旧版 `regions + allText` 格式。
+- HTTP：`GET /health`、`POST /ocr`；multipart 大文件可落盘后直接通过 `io.ReadSeeker` 识别，避免 Go 再复制完整图片。
+- 模型按目录独立管理，可通过 `MODEL`/`GOUIAOCR_MODEL_CONFIG` 切换。
+- 可选性能对比：批量、单图、标准答案 CER、CPU 和进程树内存采样。
+
+底层 C++ 推理基于 [Avafly/PaddleOCR-ncnn-CPP](https://github.com/Avafly/PaddleOCR-ncnn-CPP)，本项目固定上游 v0.3.1 和 ncnn 版本，见 `THIRD_PARTY.md`。PP-OCRv6 Tiny 使用独立 Tiny CTC 字典：6904 个字符，加 blank 和 space，共 6906 行。
+
+## 1. Ubuntu / WSL 构建
+
+需要 Ubuntu/WSL、Go 1.22+、CMake、C++17 编译器、OpenCV 开发包和 OpenMP。构建脚本会下载并编译 ncnn（CPU/OpenMP，Vulkan 关闭），然后构建常驻 worker。
+
+```bash
+sudo apt update
+sudo apt install -y \
+  build-essential cmake git curl ca-certificates pkg-config \
+  libopencv-dev libomp-dev perl python3
+
+cd ~/GouiaOCR
+
+# 一条命令完成：模型（只下载 Tiny 文件）、ncnn/C++ worker、Go CLI
+make build
+```
+
+也可以分步骤执行：
+
+```bash
+make deps       # 安装构建依赖（已有依赖可跳过）
+make models     # 下载约 3.1 MB Tiny 模型资产 + 字典
+make native     # 编译 ncnn 和 C++ worker
+make build-go   # 编译 Go CLI
+make test       # Go 单元测试
+make model-check
+```
+
+构建内存较小的机器建议限制并行任务：
+
+```bash
+GOUIAOCR_JOBS=2 make native
+```
+
+Ubuntu 22.04/24.04 的 OpenCV 4.6 可能没有单独的 `opencv2/core/matx.inl.hpp`，构建脚本会给上游可选 include 加兼容保护。该补丁解决头文件缺失，不代表所有 OpenCV 4.6 与上游 4.11 API 都完全等价。若后续遇到其他 OpenCV API 编译错误，应按实际报错处理。
+
+### GitHub 源码下载
+
+构建需要获取 ncnn 和 OCR 上游源码。默认下载脚本支持 HTTPS 镜像回退；如果 WSL 已配置 GitHub SSH Key，可以试：
+
+```bash
+ssh -T git@github.com
+GOUIAOCR_GIT_TRANSPORT=ssh make native
+```
+
+SSH 不保证一定比 HTTPS 快；浅克隆、固定 tag 和本地源码缓存才是减少重复下载的主要手段。
+
+## 2. 运行 OCR
+
+```bash
+# 单张图片
+./dist/gouiaocr -image ./screen.png
+
+# 输出完整 JSON（含文字框、坐标、置信度）
+./dist/gouiaocr -image ./screen.png -json
+
+# 兼容原 Gouia 结果结构：regions + allText
+./dist/gouiaocr -image ./screen.png -compat
+
+# 批量目录
+./dist/gouiaocr -dir ./bench/images -threads 1 -workers 1 -compat
+```
+
+兼容 JSON 示例：
+
+```json
+{
+  "regions": [
+    {
+      "text": "设置",
+      "centerX": 120,
+      "centerY": 50,
+      "accuracy": 96.2,
+      "box": [80, 30, 160, 70]
+    }
+  ],
+  "allText": "设置"
+}
+```
+
+`box` 顺序为 `[left, top, right, bottom]`，`accuracy` 为百分比（0–100）。坐标映射回原图坐标。
+
+## 3. 集成到 Gouia（推荐方式）
+
+**只初始化一次 OCR Service，长期复用；不要在每次截图时创建 `ocr.Engine`。** 一个 Engine 对应一个常驻 ncnn worker，模型只加载一次。Gouia 可以直接复用本仓库的 adapter 示例，避免重复写封装。
+
+### 引入本地源码
+
+在 Gouia 的 `go.mod` 所在目录执行（路径换成你的实际目录）：
+
+```bash
+go mod edit -require=github.com/yyszone/gouiaocr@v0.0.0
+go mod edit -replace=github.com/yyszone/gouiaocr=/home/yys/GouiaOCR
+go mod tidy
+```
+
+### 最简单的调用方式
+
+```go
+package utils
+
+import (
+    "context"
+
+    "github.com/yyszone/gouiaocr/adapter"
+    "github.com/yyszone/gouiaocr/ocr"
+)
+
+// 在 Gouia 启动时调用一次，并保存到应用级结构体/服务容器。
+var OCR *adapter.Service
+
+func InitOCR() error {
+    service, err := adapter.New()
+    if err != nil {
+        return err
+    }
+    OCR = service
+    return nil
+}
+
+// 设备截图已经在内存中：直接识别并返回文字、框坐标和置信度。
+func RecognizeScreenshot(ctx context.Context, screenshot []byte) (string, error) {
+    result, err := OCR.RecognizeBytes(ctx, screenshot)
+    if err != nil {
+        return "", err
+    }
+    return result.AllText, nil
+}
+
+// 如果后续要点击识别到的文字，使用完整结果获取区域坐标。
+func RecognizeScreenshotRegions(ctx context.Context, screenshot []byte) ([]ocr.Region, error) {
+    result, err := OCR.RecognizeBytes(ctx, screenshot)
+    if err != nil {
+        return nil, err
+    }
+    return result.Regions, nil
+}
+
+// Gouia 退出时调用一次，关闭 worker 并释放模型资源。
+func CloseOCR() error {
+    if OCR == nil {
+        return nil
+    }
+    return OCR.Close()
+}
+```
+
+如果只需要纯文本，也可以直接使用更短的底层接口：
+
+```go
+text, err := engine.RecognizeText(ctx, screenshotBytes)
+```
+
+截图保存为文件时用 `RecognizeFile`，multipart 上传文件用 `RecognizeReader`，都避免 Go 再复制整张压缩图片。`adapter/ocr.go` 提供 `RecognizeBytes`、`RecognizeFile`、`RecognizeReader`、`RecognizeText` 和 `Close`。
+
+**路径配置：** Gouia 的工作目录可能与 OCR 文件目录不同，部署时建议使用绝对路径：
+
+```bash
+export GOUIAOCR_WORKER=/opt/gouia/ocr/bin/gouiaocr-ncnn-worker
+export GOUIAOCR_MODEL_CONFIG=/opt/gouia/ocr/models/ppocrv6-tiny/config.json
+export GOUIAOCR_THREADS=1
+export GOUIAOCR_WORKERS=1
+```
+
+### Go API 速查
+
+| 方法 | 用途 |
+|---|---|
+| `adapter.New()` | 创建常驻 Gouia OCR 服务 |
+| `engine.RecognizeBytes(ctx, b)` | 内存截图，返回文字、坐标和置信度 |
+| `engine.RecognizeFile(ctx, path)` | 文件截图，流式传输 |
+| `engine.RecognizeReader(ctx, r)` | `io.ReadSeeker`，包括 multipart 文件 |
+| `engine.RecognizeText(ctx, b)` | 只返回拼接文本 |
+| `engine.RecognizeFileText(ctx, path)` | 文件形式，只返回文本 |
+| `service.Close()` | 关闭常驻 worker，释放模型资源 |
+
+## 4. HTTP API
+
+启动：
+
+```bash
+./dist/gouiaocr -server -port 8088
+```
+
+请求：
+
+```bash
+curl -F 'image=@screen.png' http://127.0.0.1:8088/ocr
+curl -F 'image=@screen.png' 'http://127.0.0.1:8088/ocr?format=compat'
+curl http://127.0.0.1:8088/health
+```
+
+HTTP 上传使用 `multipart.File` 的 `io.ReadSeeker` 接口交给引擎。超过 multipart 内存阈值的文件由 Go 标准库暂存到临时文件，减少整张图片在 Go 堆中的额外副本。请求结束会清理 multipart 临时文件。
+
+## 5. 模型升级与切换
+
+模型文件必须和对应的 `config.json`、字典成套放置。默认结构：
+
+```text
+models/
+├── ppocrv6-tiny/
+│   ├── config.json
+│   ├── det.param
+│   ├── det.bin
+│   ├── rec.param
+│   ├── rec.bin
+│   └── dict.txt
+└── ppocrv6-tiny-r2/       # 以后新增的模型版本
+    ├── config.json
+    ├── det.param
+    ├── det.bin
+    ├── rec.param
+    ├── rec.bin
+    └── dict.txt
+```
+
+### 下载当前 PP-OCRv6 Tiny 到独立版本目录
+
+```bash
+make models MODEL=ppocrv6-tiny-r2
+make model-check MODEL=ppocrv6-tiny-r2
+```
+
+默认下载器只下载当前 PP-OCRv6 Tiny 资产，支持 Hugging Face 镜像、官方源和代理回退，不下载 231 MB 的全量 Release 压缩包。`MODEL` 只是目标目录名称；若换了不同模型仓库/文件/字典，必须同步设置 `models/README.md` 中列出的文件名、SHA256、字典行数和模型配置。
+
+### 运行时切换版本
+
+```bash
+MODEL=ppocrv6-tiny-r2 make run IMAGE=bench/images/sample.jpg
+MODEL=ppocrv6-tiny-r2 make bench-single IMAGE=bench/images/sample.jpg
+```
+
+或直接指定：
+
+```bash
+./dist/gouiaocr \
+  -model-config models/ppocrv6-tiny-r2/config.json \
+  -image screen.png -json
+```
+
+也可以通过 `GOUIAOCR_MODEL_CONFIG` 设置默认模型路径。模型配置由 `ocr.New` 读取并生成临时运行配置，`infer_threads` 会按 `-threads`/环境变量覆盖。
+
+**重要：** 新模型必须导出为当前 C++ worker 支持的 ncnn 网络结构和 tensor 名称。将 ONNX、Paddle `.pdmodel` 改名为 `.param/.bin` 不会完成转换；若新模型改变 DBNet/CRNN 架构或解码逻辑，需要同时更新 native worker。
+
+## 6. 性能与精度测试
+
+OCR 运行时完全不需要 Python/Tesseract。下面这些包只用于可选基准测试，把 pytesseract/Tesseract 当作外部对照组。
+
+### 安装对照环境（只需一次）
+
+```bash
+sudo apt install -y tesseract-ocr tesseract-ocr-chi-sim python3-venv python3-full
+make bench-setup
+```
+
+`make bench-setup` 会创建 `.venv` 并安装可选测试依赖。Makefile 会自动优先使用 `.venv/bin/python`，无需每次手动 `source .venv/bin/activate`。OCR 正常运行不需要这些 Python/Tesseract 测试依赖。
+
+准备图片目录 `bench/images/`。建议使用真实手机/机顶盒截图；想测精度时，在 `bench/ground-truth/` 给图片创建同名 UTF-8 文本，例如 `screen01.jpg` 对应 `screen01.txt`。测试图片和人工答案通常不要提交到公共 Git 仓库。
+
+### 批量公平对比（速度、CPU、进程树内存）
+
+```bash
+make bench-compare IMAGE_DIR=bench/images THREADS=1
+```
+
+双方使用相同图片集、预热后各测 3 轮、取中位数。GouiaOCR 包含 Go + ncnn worker 进程树；Tesseract 包含 Python + Tesseract CLI 子进程。内存会在所有轮次/两个引擎之间选用同一种指标：若所有采样都能读取 PSS，就统一用 PSS；否则统一回退 RSS，**不会把 PSS 和 RSS 混在一个中位数里**。
+
+### 单张图片（文本、CER、速度、CPU、内存）
+
+```bash
+make bench-single \
+  IMAGE=bench/images/gt_9908.jpg \
+  TRUTH=bench/ground-truth/gt_9908.txt \
+  THREADS=1 ROUNDS=5
+```
+
+不提供 `TRUTH` 时只计算两个 OCR 输出的一致度，不代表识别准确率。提供人工答案后计算 CER（字符错误率）和字符准确率。空格/换行会先做统一规范化；标点保留。置信度口径由各引擎自行定义，不能直接当作准确率比较。
+
+### 低内存配置测试
+
+```bash
+make bench-memory IMAGE_DIR=bench/images
+```
+
+脚本测 1/2/4 线程，记录 Go 父进程 + ncnn worker 的进程树内存和耗时。当前机顶盒方向推荐从 `THREADS=1` 开始；你之前的低内存测试显示 2/4 线程并没有带来更好的吞吐。
+
+测试报告都会写入 `bench/` 下的 JSON/日志目录，已加入 `.gitignore`，不会污染源码提交。
+
+## 7. 哪些文件应该提交到 Git？
+
+**建议提交：**
+
+- Go 源码：`ocr/`、`adapter/`、`cmd/`、`examples/`。
+- 原生 worker 源码：`native/worker.cpp`。
+- 构建、模型下载、模型校验、性能测试脚本：`scripts/`。
+- `Makefile`、`go.mod`、存在时的 `go.sum`。
+- `models/<model>/config.json`、小型 `.param`、`dict.txt` 和模型说明；它们用于记录模型结构和 CTC 字典版本。
+- `README.md`、`LICENSE`、`NOTICE`、`THIRD_PARTY.md`。
+- 安全、可公开且可复现的人工标准答案可以按需提交；默认 `.gitignore` 忽略它们，确认可公开后用 `git add -f bench/ground-truth/xxx.txt` 选择性提交。
+
+**不要提交：**
+
+- `models/*/*.bin` 等大模型权重（建议使用模型下载器、Release 附件或 Git LFS）。
+- `native/ncnn/`、`native/upstream/`：第三方 Git clone，不是本项目源码。
+- `native/deps/`、`native/**/build-*`、`bin/`、`dist/`：编译产物和本机运行库。
+- `.cache/`、`.venv/`、`venv/`、`__pycache__/`。
+- `bench/images/`：真实截图、私人或业务数据。
+- `bench/ground-truth/*.txt`：默认忽略的测试答案，可按需选择性提交。
+- `bench/*results*`、`*.log`、`*.tmp`：机器相关的性能报告和临时文件。
+
+查看哪些文件会被忽略：
+
+```bash
+git status --short
+git check-ignore -v native/ncnn models/ppocrv6-tiny/det.bin .venv bench/images/example.jpg
+```
+
+## 8. 线程、模型参数与性能建议
+
+- 默认 `Threads=1`、`Workers=1`，适合内存小的机顶盒。
+- `-threads 2` 可作为桌面设备的可选测试，不要假定线程越多越快；低内存模式下线程数增加可能导致调度开销和内存上升。
+- `det.max_side_len=512` 是当前低内存默认值；调高到 640/736 可能保留更多小字，但增加检测张量和耗时。
+- 方向分类 `cls.enable=false`，默认不加载 angle 模型。
+- worker 的 `Convolution 1d input compatibility path is deprecated` 是 ncnn 对旧模型层表达的迁移建议，不是推理失败；模型目前可正常运行。后续若要消除，需要验证 `.param` 转换后输出完全一致，不能直接文本替换权重。
+
+## 9. 平台说明
+
+Go 前端可交叉编译 Linux amd64/arm64/ARMv7 和 Windows amd64/arm64；但 ncnn C++ worker、OpenCV 和动态库必须针对目标系统/架构单独构建。`make native` 只构建当前主机平台。不能只交叉编译 Go 文件就得到可运行的目标 OCR 完整包。
+
+Linux 目标运行时需要匹配的 ncnn/OpenCV 动态库及系统 C++ runtime。`make package-linux-amd64` 会打包当前主机 worker；其他架构须先准备目标 worker 和运行库，再设置 `NATIVE_WORKER`、`NATIVE_RUNTIME_DIR`。
+
+```bash
+make build-go-all
+make package-linux-arm64 NATIVE_WORKER=/path/to/arm64/worker NATIVE_RUNTIME_DIR=/path/to/arm64/lib
+```
+
+## 10. 版本与第三方说明
+
+当前源码版本见 `VERSION`。上游来源、固定 tag、依赖许可和模型来源见 `THIRD_PARTY.md`。如果升级 ncnn 或 PaddleOCR-ncnn-CPP，请保留 tag、更新构建补丁，并重新运行：
+
+```bash
+make test
+make native
+make build-go
+make bench-compare IMAGE_DIR=bench/images THREADS=1
+make bench-single IMAGE=bench/images/gt_9908.jpg TRUTH=bench/ground-truth/gt_9908.txt
+```
+
+任何性能结果只对记录的硬件、系统、图片集和参数有效；请在最终目标机顶盒上重新跑基准。

@@ -1,0 +1,1 @@
+{"cls":{"enable":false,"fp16":false,"infer_threads":1,"model_path":"","most_angle":true,"reco_threads":1},"det":{"bitmap_thres":0.2,"box_thres":0.45,"fp16":false,"infer_threads":1,"max_side_len":640,"model_path":"det","padding":0,"unclip_ratio":1.4},"rec":{"fp16":false,"infer_threads":1,"keys_path":"dict.txt","model_path":"rec","reco_threads":1},"save":false}
