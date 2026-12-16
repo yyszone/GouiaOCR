@@ -12,7 +12,7 @@ ROUNDS ?= 3
 BIN ?= dist/gouiaocr
 PYTHON ?= $(if $(wildcard .venv/bin/python),.venv/bin/python,python3)
 
-.PHONY: help deps models model-check model-info patch-memory native build build-go test run serve bench bench-memory bench-compare bench-single bench-setup clean
+.PHONY: help deps models model-check model-info model-bundle patch-memory native runtime-check build build-go test run serve bench bench-memory bench-compare bench-single bench-setup bench-bundle bench-model-bundle clean
 
 help:
 	@echo 'GouiaOCR Go + ncnn + PP-OCRv6 Tiny'
@@ -21,7 +21,9 @@ help:
 	@echo '  make deps                         Install Ubuntu build dependencies'
 	@echo '  make models [MODEL=name]          Download model into models/<name>/'
 	@echo '  make model-check [MODEL=name]     Validate model config/assets'
-	@echo '  make native                       Build ncnn + persistent C++ worker'
+	@echo '  make model-bundle [MODEL=name]    Pack all platform-independent model files into bin/gouiaocr-models.tar.gz'
+	@echo '  make native                       Build worker and bundle Linux shared libraries into bin/lib'
+	@echo '  make runtime-check                Check local worker/model/runtime startup'
 	@echo '  make build-go                     Build Go CLI/API'
 	@echo '  make build [MODEL=name]           Download model + build native + Go'
 	@echo ''
@@ -34,6 +36,8 @@ help:
 	@echo '  make bench-compare IMAGE_DIR=bench/images THREADS=1'
 	@echo '  make bench-single IMAGE=bench/images/one.jpg [TRUTH=bench/ground-truth/one.txt]'
 	@echo '  make bench-memory IMAGE_DIR=bench/images'
+	@echo '  make bench-bundle IMAGE_DIR=bench/images  Compare system vs bundled runtime performance'
+	@echo '  make bench-model-bundle IMAGE_DIR=bench/images Compare unpacked model vs one-file model bundle'
 	@echo ''
 	@echo 'Other:'
 	@echo '  make test | make clean'
@@ -50,6 +54,9 @@ models:
 model-check:
 	bash scripts/check_model.sh "$(MODEL_CONFIG)"
 
+model-bundle: models
+	bash scripts/package_model.sh "$(ROOT)/$(MODEL_DIR)" "$(ROOT)/bin/gouiaocr-models.tar.gz"
+
 model-info:
 	@echo "MODEL=$(MODEL)"
 	@echo "MODEL_DIR=$(MODEL_DIR)"
@@ -61,6 +68,9 @@ patch-memory:
 
 native:
 	GOUIAOCR_JOBS=$(JOBS) bash scripts/build_native.sh
+
+runtime-check:
+	bash scripts/check_linux_runtime.sh "$(ROOT)/bin/gouiaocr-ncnn-worker" "$(ROOT)/$(MODEL_CONFIG)"
 
 build-go:
 	mkdir -p dist
@@ -97,6 +107,13 @@ bench-single:
 	@test -n "$(IMAGE)" || (echo "Usage: make bench-single IMAGE=one.jpg [TRUTH=one.txt] [THREADS=1] [ROUNDS=3]" && exit 2)
 	GOUIAOCR_MODEL_CONFIG="$(MODEL_CONFIG)" $(PYTHON) scripts/bench_single.py --bin "$(BIN)" --image "$(IMAGE)" --threads "$(THREADS)" --rounds "$(ROUNDS)" $(if $(TRUTH),--truth "$(TRUTH)",) $(if $(OUT),--out "$(OUT)",)
 
+# Compare identical worker bytes using host libraries vs the private bin/lib bundle.
+bench-bundle: build-go package-linux-amd64
+	$(PYTHON) scripts/bench_bundle.py --bin "$(ROOT)/dist/gouiaocr" --system-worker "$(ROOT)/bin/gouiaocr-ncnn-worker" --bundled-worker "$(ROOT)/dist/packages/linux-amd64/bin/gouiaocr-ncnn-worker" --model-config "$(ROOT)/$(MODEL_CONFIG)" --images "$(ROOT)/$(IMAGE_DIR)" --threads "$(THREADS)" --rounds "$(ROUNDS)"
+
+bench-model-bundle: build-go native model-bundle
+	$(PYTHON) scripts/bench_model_bundle.py --bin "$(ROOT)/dist/gouiaocr" --worker "$(ROOT)/bin/gouiaocr-ncnn-worker" --model-config "$(ROOT)/$(MODEL_CONFIG)" --model-archive "$(ROOT)/bin/gouiaocr-models.tar.gz" --images "$(ROOT)/$(IMAGE_DIR)" --threads "$(THREADS)" --rounds "$(ROUNDS)"
+
 clean:
 	rm -rf dist bin/gouiaocr-ncnn-worker native/upstream/build-gouia native/ncnn/build-gouia
 
@@ -129,19 +146,19 @@ NATIVE_RUNTIME_DIR ?=
 
 .PHONY: package-linux-amd64 package-linux-arm64 package-linux-arm32 package-windows-amd64 package-windows-arm64 package-all
 
-package-linux-amd64: build-go-linux-amd64 models native
+package-linux-amd64: build-go-linux-amd64 models native model-bundle
 	GOUIAOCR_TARGET=linux-amd64 GOUIAOCR_GOOS=linux GOUIAOCR_GO_BINARY=$(ROOT)/dist/go/linux-amd64/gouiaocr GOUIAOCR_NATIVE_WORKER=$(ROOT)/bin/gouiaocr-ncnn-worker GOUIAOCR_NATIVE_RUNTIME_DIR=$(ROOT)/bin/lib GOUIAOCR_MODEL_DIR=$(ROOT)/$(MODEL_DIR) bash scripts/package_target.sh
 
-package-linux-arm64: build-go-linux-arm64 models
+package-linux-arm64: build-go-linux-arm64 models model-bundle
 	GOUIAOCR_TARGET=linux-arm64 GOUIAOCR_GOOS=linux GOUIAOCR_GO_BINARY=$(ROOT)/dist/go/linux-arm64/gouiaocr GOUIAOCR_NATIVE_WORKER="$(if $(NATIVE_WORKER),$(NATIVE_WORKER),$(ROOT)/native/out/linux-arm64/gouiaocr-ncnn-worker)" GOUIAOCR_NATIVE_RUNTIME_DIR="$(NATIVE_RUNTIME_DIR)" GOUIAOCR_MODEL_DIR=$(ROOT)/$(MODEL_DIR) bash scripts/package_target.sh
 
-package-linux-arm32: build-go-linux-arm32 models
+package-linux-arm32: build-go-linux-arm32 models model-bundle
 	GOUIAOCR_TARGET=linux-arm32 GOUIAOCR_GOOS=linux GOUIAOCR_GO_BINARY=$(ROOT)/dist/go/linux-arm32/gouiaocr GOUIAOCR_NATIVE_WORKER="$(if $(NATIVE_WORKER),$(NATIVE_WORKER),$(ROOT)/native/out/linux-arm32/gouiaocr-ncnn-worker)" GOUIAOCR_NATIVE_RUNTIME_DIR="$(NATIVE_RUNTIME_DIR)" GOUIAOCR_MODEL_DIR=$(ROOT)/$(MODEL_DIR) bash scripts/package_target.sh
 
-package-windows-amd64: build-go-windows-amd64 models
+package-windows-amd64: build-go-windows-amd64 models model-bundle
 	GOUIAOCR_TARGET=windows-amd64 GOUIAOCR_GOOS=windows GOUIAOCR_GO_BINARY=$(ROOT)/dist/go/windows-amd64/gouiaocr.exe GOUIAOCR_NATIVE_WORKER="$(if $(NATIVE_WORKER),$(NATIVE_WORKER),$(ROOT)/native/out/windows-amd64/gouiaocr-ncnn-worker.exe)" GOUIAOCR_NATIVE_RUNTIME_DIR="$(NATIVE_RUNTIME_DIR)" GOUIAOCR_MODEL_DIR=$(ROOT)/$(MODEL_DIR) bash scripts/package_target.sh
 
-package-windows-arm64: build-go-windows-arm64 models
+package-windows-arm64: build-go-windows-arm64 models model-bundle
 	GOUIAOCR_TARGET=windows-arm64 GOUIAOCR_GOOS=windows GOUIAOCR_GO_BINARY=$(ROOT)/dist/go/windows-arm64/gouiaocr.exe GOUIAOCR_NATIVE_WORKER="$(if $(NATIVE_WORKER),$(NATIVE_WORKER),$(ROOT)/native/out/windows-arm64/gouiaocr-ncnn-worker.exe)" GOUIAOCR_NATIVE_RUNTIME_DIR="$(NATIVE_RUNTIME_DIR)" GOUIAOCR_MODEL_DIR=$(ROOT)/$(MODEL_DIR) bash scripts/package_target.sh
 
 package-all: package-linux-amd64 package-linux-arm64 package-linux-arm32 package-windows-amd64 package-windows-arm64

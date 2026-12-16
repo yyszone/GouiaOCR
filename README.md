@@ -52,6 +52,7 @@ make build
 ```bash
 make deps       # 安装构建依赖（已有依赖可跳过）
 make models     # 下载约 3.1 MB Tiny 模型资产 + 字典
+make model-bundle # 打包成 bin/gouiaocr-models.tar.gz（跨平台通用）
 make native     # 编译 ncnn 和 C++ worker
 make build-go   # 编译 Go CLI
 make test       # Go 单元测试
@@ -226,25 +227,25 @@ HTTP 上传使用 `multipart.File` 的 `io.ReadSeeker` 接口交给引擎。超�
 
 ## 5. 模型升级与切换
 
-模型文件必须和对应的 `config.json`、字典成套放置。默认结构：
+模型文件必须和对应的 `config.json`、字典成套放置。开发目录仍使用普通模型目录：
 
 ```text
-models/
-├── ppocrv6-tiny/
-│   ├── config.json
-│   ├── det.param
-│   ├── det.bin
-│   ├── rec.param
-│   ├── rec.bin
-│   └── dict.txt
-└── ppocrv6-tiny-r2/       # 以后新增的模型版本
-    ├── config.json
-    ├── det.param
-    ├── det.bin
-    ├── rec.param
-    ├── rec.bin
-    └── dict.txt
+models/ppocrv6-tiny/
+├── config.json
+├── det.param
+├── det.bin
+├── rec.param
+├── rec.bin
+└── dict.txt
 ```
+
+发布时运行 `make model-bundle`，将这六个文件及 SHA256 清单合并为一个跨平台通用文件：
+
+```text
+bin/gouiaocr-models.tar.gz
+```
+
+所有 Linux/Windows amd64、arm64、ARM32 发布包都复制这同一个模型包。模型是纯数据，与 CPU 架构无关；原生 Worker 和动态库仍需按平台分别构建。首次启动自动校验并解压到用户缓存目录，后续启动直接复用，不会在每次 OCR 时解压。
 
 ### 下载当前 PP-OCRv6 Tiny 到独立版本目录
 
@@ -273,6 +274,37 @@ MODEL=ppocrv6-tiny-r2 make bench-single IMAGE=bench/images/sample.jpg
 也可以通过 `GOUIAOCR_MODEL_CONFIG` 设置默认模型路径。模型配置由 `ocr.New` 读取并生成临时运行配置，`infer_threads` 会按 `-threads`/环境变量覆盖。
 
 **重要：** 新模型必须导出为当前 C++ worker 支持的 ncnn 网络结构和 tensor 名称。将 ONNX、Paddle `.pdmodel` 改名为 `.param/.bin` 不会完成转换；若新模型改变 DBNet/CRNN 架构或解码逻辑，需要同时更新 native worker。
+
+## Linux 免安装运行包（自动收集原生动态库）
+
+Linux `make native` 会将 Worker 依赖的非 glibc 动态库收集到 `bin/lib/`，包括 OpenCV、ncnn、OpenMP、C++ runtime 以及 OpenCV 编解码器的传递依赖。`make package-linux-amd64` 会把 Worker、`bin/lib/` 和模型一起打入发布包；目标电脑不需要另外安装 OpenCV、ncnn、OpenMP 或 Tesseract。
+
+```bash
+# 在 Linux/WSL 构建机上执行
+make models
+make native
+make runtime-check
+make package-linux-amd64
+```
+
+发布包目录为 `dist/packages/linux-amd64/`，运行：
+
+```bash
+cd dist/packages/linux-amd64
+./run.sh -image /path/to/screen.png -json
+```
+
+也可以直接将整个目录复制到 NAS/其他电脑，不要只复制 `gouiaocr` 或 Worker。打包脚本会扫描 `ldd` 的完整依赖闭包，并跳过 glibc 和 ELF loader；**Linux 目标机仍然必须有兼容版本的 glibc/动态加载器**。为照顾较老的发行版，应在较老的基线系统（例如较老版本的 Ubuntu/Debian）构建，再到较新的 Arch/NAS 测试。打包时会打印依赖包体积和检测到的 GLIBC 符号版本。
+
+构建后会执行 `ldd` 检查；打包目标与构建机架构相同时，还会真正启动 Worker 并验证模型 READY 握手。跨架构包无法在当前主机上执行握手，必须在对应目标设备上测试。
+
+### 打包前后性能对照
+
+```bash
+make bench-bundle IMAGE_DIR=bench/images THREADS=1 ROUNDS=5
+```
+
+该测试使用相同 Go CLI、相同 Worker 二进制、相同模型和图片，交替比较“依赖宿主机安装的动态库”和“使用发布包 `bin/lib/` 中的私有动态库”，报告 5 轮中位数、CPU、进程树 PSS/RSS 和输出一致性。它衡量的是运行库打包带来的加载/启动开销，不是不同机器之间的绝对性能对比。NAS 上的真实速度仍建议使用 `make bench-memory IMAGE_DIR=bench/images`，并在同一台机器、同一批图片、同样线程数下记录结果。
 
 ## 6. 性能与精度测试
 
@@ -307,6 +339,16 @@ make bench-single \
 ```
 
 不提供 `TRUTH` 时只计算两个 OCR 输出的一致度，不代表识别准确率。提供人工答案后计算 CER（字符错误率）和字符准确率。空格/换行会先做统一规范化；标点保留。置信度口径由各引擎自行定义，不能直接当作准确率比较。
+
+### 单文件模型包启动开销
+
+模型权重和字典与 CPU 架构无关。发布时 `make model-bundle` 会生成唯一的 `bin/gouiaocr-models.tar.gz`，Linux amd64/arm64/ARM32 与 Windows 包可以复制同一个文件。引擎首次启动时校验 SHA256 并解压到用户缓存；后续启动复用缓存，不会在每次 OCR 时解压。可测量首次解压和缓存命中的启动开销：
+
+```bash
+make bench-model-bundle IMAGE_DIR=bench/images THREADS=1 ROUNDS=5
+```
+
+测试会比较普通模型目录、首次使用单文件模型包、缓存命中三种模式，并检查 OCR 输出是否完全一致。
 
 ### 低内存配置测试
 
@@ -359,7 +401,7 @@ git check-ignore -v native/ncnn models/ppocrv6-tiny/det.bin .venv bench/images/e
 
 Go 前端可交叉编译 Linux amd64/arm64/ARMv7 和 Windows amd64/arm64；但 ncnn C++ worker、OpenCV 和动态库必须针对目标系统/架构单独构建。`make native` 只构建当前主机平台。不能只交叉编译 Go 文件就得到可运行的目标 OCR 完整包。
 
-Linux 目标运行时需要匹配的 ncnn/OpenCV 动态库及系统 C++ runtime。`make package-linux-amd64` 会打包当前主机 worker；其他架构须先准备目标 worker 和运行库，再设置 `NATIVE_WORKER`、`NATIVE_RUNTIME_DIR`。
+Linux 目标运行时由 `make native` 自动收集 ncnn/OpenCV 及其非 glibc 传递依赖到 `bin/lib/`。glibc 和 ELF loader 仍使用目标系统版本。`make package-linux-amd64` 会打包当前主机 Worker 和运行库；其他架构须先准备目标 Worker 和对应运行库，再设置 `NATIVE_WORKER`、`NATIVE_RUNTIME_DIR`。
 
 ```bash
 make build-go-all

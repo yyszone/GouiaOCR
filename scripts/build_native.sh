@@ -80,7 +80,12 @@ target_include_directories(gouiaocr-ncnn-worker PRIVATE
 )
 target_link_libraries(gouiaocr-ncnn-worker PRIVATE \${OpenCV_LIBS} ncnn OpenMP::OpenMP_CXX)
 target_compile_options(gouiaocr-ncnn-worker PRIVATE -O3)
-set_target_properties(gouiaocr-ncnn-worker PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${ROOT}/bin")
+set_target_properties(gouiaocr-ncnn-worker PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${ROOT}/bin"
+  BUILD_RPATH "\$ORIGIN/lib"
+  INSTALL_RPATH "\$ORIGIN/lib"
+  BUILD_WITH_INSTALL_RPATH TRUE
+)
 CMAKE
 
 cmake -S "$UPSTREAM" -B "$UPSTREAM/build-gouia" \
@@ -88,8 +93,11 @@ cmake -S "$UPSTREAM" -B "$UPSTREAM/build-gouia" \
   -DCMAKE_PREFIX_PATH="$DEPS"
 cmake --build "$UPSTREAM/build-gouia" --target gouiaocr-ncnn-worker --parallel "$JOBS"
 
-# Copy dynamic ncnn runtime beside worker if the build produced one.
+# Bundle the complete non-glibc shared-library dependency closure. This includes
+# OpenCV and its codec/transitive libraries, ncnn, OpenMP, libstdc++ and libgcc.
+# glibc and the ELF loader remain system requirements and are deliberately not copied.
 mkdir -p "$ROOT/bin/lib"
-find "$DEPS/lib" -maxdepth 2 -type f \( -name 'libncnn.so*' -o -name 'libomp.so*' \) -exec cp -L {} "$ROOT/bin/lib/" \; 2>/dev/null || true
+LD_LIBRARY_PATH="$ROOT/bin/lib:$DEPS/lib:${LD_LIBRARY_PATH:-}" \
+  bash "$ROOT/scripts/bundle_linux_runtime.sh" "$ROOT/bin/gouiaocr-ncnn-worker" "$ROOT/bin/lib"
 
-echo "[GouiaOCR] Native worker built: $ROOT/bin/gouiaocr-ncnn-worker"
+echo "[GouiaOCR] Native worker built and runtime bundled: $ROOT/bin/gouiaocr-ncnn-worker"

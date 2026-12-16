@@ -66,10 +66,3 @@ htmlcov/
 Thumbs.db
 .idea/
 .vscode/
-
-scripts/fix_bench_compare_path.sh
-scripts/fix_json_string_append.sh
-scripts/patch_memory_mode.sh
-scripts/patch_opencv_compat.sh
-scripts/patch_performance_memory.sh
-models/ppocrv6-tiny/.gouiaocr-runtime-3080200898.json

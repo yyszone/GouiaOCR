@@ -25,12 +25,13 @@ var (
 )
 
 type Config struct {
-	WorkerPath      string
-	ModelConfigPath string
-	Threads         int
-	Workers         int
-	MaxImageBytes   int64
-	MaxImagePixels  int64
+	WorkerPath       string
+	ModelConfigPath  string
+	ModelArchivePath string
+	Threads          int
+	Workers          int
+	MaxImageBytes    int64
+	MaxImagePixels   int64
 }
 
 type Point struct {
@@ -72,6 +73,34 @@ type workerReply struct {
 	Result
 }
 
+type cappedLog struct {
+	mu   sync.Mutex
+	data []byte
+}
+
+func (b *cappedLog) Write(p []byte) (int, error) {
+	const limit = 64 << 10
+	n := len(p)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if n >= limit {
+		b.data = append(b.data[:0], p[n-limit:]...)
+		return n, nil
+	}
+	if excess := len(b.data) + n - limit; excess > 0 {
+		copy(b.data, b.data[excess:])
+		b.data = b.data[:len(b.data)-excess]
+	}
+	b.data = append(b.data, p...)
+	return n, nil
+}
+
+func (b *cappedLog) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return string(append([]byte(nil), b.data...))
+}
+
 type Engine struct {
 	cmd      *exec.Cmd
 	stdin    io.WriteCloser
@@ -87,12 +116,13 @@ type Engine struct {
 
 func DefaultConfig() Config {
 	return Config{
-		WorkerPath:      filepath.Join("bin", workerBinaryName()),
-		ModelConfigPath: filepath.Join("models", "ppocrv6-tiny", "config.json"),
-		Threads:         1,
-		Workers:         1,
-		MaxImageBytes:   20 << 20,
-		MaxImagePixels:  24_000_000,
+		WorkerPath:       filepath.Join("bin", workerBinaryName()),
+		ModelConfigPath:  filepath.Join("models", "ppocrv6-tiny", "config.json"),
+		ModelArchivePath: filepath.Join("bin", "gouiaocr-models.tar.gz"),
+		Threads:          1,
+		Workers:          1,
+		MaxImageBytes:    20 << 20,
+		MaxImagePixels:   24_000_000,
 	}
 }
 
@@ -118,6 +148,9 @@ func New(cfg Config) (*Engine, error) {
 	if cfg.ModelConfigPath == "" {
 		cfg.ModelConfigPath = defaults.ModelConfigPath
 	}
+	if cfg.ModelArchivePath == "" {
+		cfg.ModelArchivePath = defaults.ModelArchivePath
+	}
 	if cfg.Threads < 1 {
 		cfg.Threads = defaults.Threads
 	}
@@ -132,12 +165,12 @@ func New(cfg Config) (*Engine, error) {
 	}
 
 	workerPath := ResolvePath(cfg.WorkerPath)
-	configPath := ResolvePath(cfg.ModelConfigPath)
 	if st, err := os.Stat(workerPath); err != nil || st.IsDir() {
-		return nil, fmt.Errorf("gouiaocr: ncnn worker not found: %s (run make native)", workerPath)
+		return nil, fmt.Errorf("gouiaocr: ncnn worker not found: %s (install the platform-specific Worker under bin/)", workerPath)
 	}
-	if st, err := os.Stat(configPath); err != nil || st.IsDir() {
-		return nil, fmt.Errorf("gouiaocr: model config not found: %s (run make models)", configPath)
+	configPath, err := resolveModelConfigPath(cfg.ModelConfigPath, cfg.ModelArchivePath)
+	if err != nil {
+		return nil, err
 	}
 
 	modelDir, tempConfig, err := prepareRuntimeConfig(configPath, cfg.Threads)
@@ -148,7 +181,14 @@ func New(cfg Config) (*Engine, error) {
 
 	cmd := exec.Command(workerPath, tempConfig)
 	cmd.Dir = modelDir
-	cmd.Stderr = io.Discard
+	// Keep ncnn compatibility suggestions out of normal task logs, but retain
+	// stderr so a worker that exits before READY reports the real loader error.
+	var stderrLog cappedLog
+	if os.Getenv("GOUIAOCR_VERBOSE") == "1" {
+		cmd.Stderr = io.MultiWriter(os.Stderr, &stderrLog)
+	} else {
+		cmd.Stderr = &stderrLog
+	}
 	if os.PathSeparator != '\\' {
 		libDir := filepath.Join(filepath.Dir(workerPath), "lib")
 		if st, statErr := os.Stat(libDir); statErr == nil && st.IsDir() {
@@ -174,19 +214,30 @@ func New(cfg Config) (*Engine, error) {
 	readyLine, err := reader.ReadBytes('\n')
 	if err != nil {
 		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
+		waitErr := cmd.Wait()
 		cleanup()
-		return nil, fmt.Errorf("gouiaocr: ncnn worker did not become ready: %w", err)
+		detail := strings.TrimSpace(stderrLog.String())
+		if detail == "" {
+			detail = "worker exited before sending READY; check its CPU architecture, shared libraries, model files and memory"
+		}
+		return nil, fmt.Errorf("gouiaocr: ncnn worker did not become ready: %w (exit=%v); stderr: %s", err, waitErr, detail)
 	}
 	var ready workerReply
 	if err := json.Unmarshal(bytes.TrimSpace(readyLine), &ready); err != nil || !ready.Ready {
 		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
+		waitErr := cmd.Wait()
 		cleanup()
+		detail := strings.TrimSpace(stderrLog.String())
 		if ready.Error != "" {
-			return nil, fmt.Errorf("gouiaocr: ncnn worker initialization: %s", ready.Error)
+			if detail != "" {
+				return nil, fmt.Errorf("gouiaocr: ncnn worker initialization: %s (exit=%v); stderr: %s", ready.Error, waitErr, detail)
+			}
+			return nil, fmt.Errorf("gouiaocr: ncnn worker initialization: %s (exit=%v)", ready.Error, waitErr)
 		}
-		return nil, fmt.Errorf("gouiaocr: invalid ncnn worker handshake: %s", strings.TrimSpace(string(readyLine)))
+		if detail != "" {
+			return nil, fmt.Errorf("gouiaocr: invalid ncnn worker handshake: %s (exit=%v); stderr: %s", strings.TrimSpace(string(readyLine)), waitErr, detail)
+		}
+		return nil, fmt.Errorf("gouiaocr: invalid ncnn worker handshake: %s (exit=%v)", strings.TrimSpace(string(readyLine)), waitErr)
 	}
 
 	return &Engine{
@@ -275,7 +326,9 @@ func prepareRuntimeConfig(path string, threads int) (string, string, error) {
 	if err != nil {
 		return "", "", err
 	}
-	f, err := os.CreateTemp(modelDir, ".gouiaocr-runtime-*.json")
+	// Runtime config stores absolute model paths, so it can live in the system
+	// temp directory. This also supports read-only application install folders.
+	f, err := os.CreateTemp("", ".gouiaocr-runtime-*.json")
 	if err != nil {
 		return "", "", fmt.Errorf("gouiaocr: create runtime config: %w", err)
 	}

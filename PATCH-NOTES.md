@@ -23,3 +23,21 @@
 - One persistent native worker per Engine.
 - Low-memory region-by-region recognition, mapped model weights, reduced JPEG decode, direct CRNN tensor decode, and zero-padding no-clone path.
 - Legacy-compatible `regions` + `allText` output.
+
+## v1.3.1 - portable Linux runtime bundle
+
+- Linux native builds now collect the complete non-glibc `ldd` dependency closure into `bin/lib/`, including OpenCV codecs/transitive libraries, ncnn, OpenMP and C++ runtime libraries.
+- The Worker is linked with `$ORIGIN/lib` RUNPATH; the Go launcher also sets `LD_LIBRARY_PATH` from the Worker-adjacent `lib` directory.
+- Linux packages include the private runtime directory and run a dependency + model READY smoke test when the package target matches the build host architecture.
+- glibc and the ELF loader are deliberately not bundled. The target must provide a compatible glibc; build on an older supported Linux baseline for wider compatibility.
+- Worker stderr is retained in a bounded buffer: ncnn compatibility warnings stay out of normal logs, but startup failures include the actual loader/worker stderr and exit status.
+- Added `make bench-bundle` to compare system-shared-library and private `bin/lib` execution with identical worker bytes, model and images, reporting median wall time, CPU, process-tree PSS/RSS and output equality.
+
+## v1.3.2 — Universal model bundle
+
+- Added `make model-bundle`, which packs PP-OCRv6 Tiny config, detector/recognizer weights, dictionary and SHA256 manifest into `bin/gouiaocr-models.tar.gz`.
+- The model archive is architecture-independent and is copied unchanged into Linux/Windows amd64, arm64 and Linux ARM32 package layouts.
+- Release packages now carry one model archive in `bin/` instead of six individual model files under `models/`.
+- The Go engine automatically extracts the archive on first launch into the per-user cache, verifies SHA256 checksums and reuses the cache on later launches. The application install folder can remain read-only.
+- Added safe extraction checks (flat allowlist, path traversal rejection, per-file/total size limits) and Go tests for extraction/cache reuse.
+- Runtime config is written to the OS temporary directory so a read-only model/install directory is supported.

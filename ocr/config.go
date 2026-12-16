@@ -14,6 +14,9 @@ func ConfigFromEnv() Config {
 	if v := os.Getenv("GOUIAOCR_MODEL_CONFIG"); v != "" {
 		c.ModelConfigPath = v
 	}
+	if v := os.Getenv("GOUIAOCR_MODEL_ARCHIVE"); v != "" {
+		c.ModelArchivePath = v
+	}
 	if v, err := strconv.Atoi(os.Getenv("GOUIAOCR_THREADS")); err == nil && v > 0 {
 		c.Threads = v
 	}
