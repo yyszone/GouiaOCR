@@ -298,6 +298,44 @@ jobs:
           echo "===== ARM32 Worker 和模型验证成功 ====="
 
           ARM32_SCRIPT
+          echo "===== 搜索实际生成的 ARM32 Worker ====="
+
+          find . \
+            -type f \
+            -name 'gouiaocr-ncnn-worker' \
+            -not -path './.git/*' \
+            -print
+
+          WORKER_PATH="$(
+            find . \
+              -type f \
+              -name 'gouiaocr-ncnn-worker' \
+              -not -path './.git/*' \
+              -print -quit
+          )"
+
+          if [[ -z "$WORKER_PATH" ]]; then
+            echo "错误：整个工作区都没有找到 ARM32 Worker。"
+            echo "===== bin 目录 ====="
+            ls -lah bin || true
+            echo "===== native 目录 ====="
+            find native -maxdepth 4 -type f 2>/dev/null | head -100 || true
+            echo "===== dist 目录 ====="
+            find dist -maxdepth 4 -type f 2>/dev/null | head -100 || true
+            exit 1
+          fi
+
+          mkdir -p bin
+
+          if [[ "$WORKER_PATH" != "bin/gouiaocr-ncnn-worker" ]]; then
+            echo "发现 Worker 位于：$WORKER_PATH"
+            cp "$WORKER_PATH" bin/gouiaocr-ncnn-worker
+          fi
+
+          chmod 0755 bin/gouiaocr-ncnn-worker
+
+          echo "===== Worker 已定位 ====="
+          file bin/gouiaocr-ncnn-worker
 
       # 7. 验证架构和目标设备 glibc 兼容性
       - name: Verify ARM32 ABI and glibc compatibility
