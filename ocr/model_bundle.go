@@ -32,19 +32,26 @@ var allowedModelFiles = map[string]bool{
 	"manifest.sha256": true,
 }
 
-// resolveModelConfigPath first uses a conventional unpacked model directory.
-// If it is absent, it automatically extracts the architecture-independent model
-// bundle into the per-user cache and returns the cached config.json.
+// resolveModelConfigPath prefers a complete unpacked model directory. A source
+// tree may contain config.json without the large weight files; in that case the
+// universal archive must win and be extracted into the per-user cache.
 func resolveModelConfigPath(configPath, archivePath string) (string, error) {
 	configPath = ResolvePath(configPath)
+	configExists := false
 	if st, err := os.Stat(configPath); err == nil && !st.IsDir() {
-		return filepath.Abs(configPath)
+		configExists = true
+		if modelDirectoryComplete(filepath.Dir(configPath)) {
+			return filepath.Abs(configPath)
+		}
 	}
 
 	archivePath = ResolvePath(archivePath)
 	if st, err := os.Stat(archivePath); err != nil || st.IsDir() {
+		if configExists {
+			return "", fmt.Errorf("gouiaocr: incomplete model directory %s: config.json exists but det/rec weights or dict.txt are missing; model bundle %s was not found", filepath.Dir(configPath), archivePath)
+		}
 		return "", fmt.Errorf(
-			"gouiaocr: model not found; config=%s; bundle=%s (copy the universal %s into bin/ or set GOUIAOCR_MODEL_CONFIG)",
+			"gouiaocr: model not found; config=%s; bundle=%s (copy the universal %s into bin/ or set GOUIAOCR_MODEL_ARCHIVE)",
 			configPath, archivePath, modelBundleName,
 		)
 	}
@@ -58,6 +65,19 @@ func resolveModelConfigPath(configPath, archivePath string) (string, error) {
 		return "", err
 	}
 	return filepath.Join(modelDir, "config.json"), nil
+}
+
+// modelDirectoryComplete prevents a lightweight source-only config.json from
+// shadowing the universal model archive. All model assets are architecture-
+// independent but must be present as one consistent set.
+func modelDirectoryComplete(dir string) bool {
+	for _, name := range requiredModelFiles {
+		st, err := os.Stat(filepath.Join(dir, name))
+		if err != nil || st.IsDir() || st.Size() == 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // extractModelArchive safely extracts a small, flat model bundle. It rejects

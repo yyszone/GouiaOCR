@@ -168,6 +168,9 @@ func New(cfg Config) (*Engine, error) {
 	if st, err := os.Stat(workerPath); err != nil || st.IsDir() {
 		return nil, fmt.Errorf("gouiaocr: ncnn worker not found: %s (install the platform-specific Worker under bin/)", workerPath)
 	}
+	if err := ensureWorkerExecutable(workerPath); err != nil {
+		return nil, err
+	}
 	configPath, err := resolveModelConfigPath(cfg.ModelConfigPath, cfg.ModelArchivePath)
 	if err != nil {
 		return nil, err
@@ -246,6 +249,34 @@ func New(cfg Config) (*Engine, error) {
 		maxByte: cfg.MaxImageBytes, maxPix: cfg.MaxImagePixels,
 		tempCfg: tempConfig, modelDir: modelDir,
 	}, nil
+}
+
+// ensureWorkerExecutable repairs execute bits lost when a package was copied
+// through filesystems or archive tools that do not preserve Unix permissions.
+// Windows does not use Unix executable mode bits.
+func ensureWorkerExecutable(path string) error {
+	if os.PathSeparator == '\\' {
+		return nil
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("gouiaocr: stat worker %s: %w", path, err)
+	}
+	if st.Mode().Perm()&0o111 != 0 {
+		return nil
+	}
+	mode := st.Mode().Perm() | 0o111
+	if err := os.Chmod(path, mode); err != nil {
+		return fmt.Errorf("gouiaocr: worker is not executable and automatic chmod failed for %s: %w", path, err)
+	}
+	st, err = os.Stat(path)
+	if err != nil || st.Mode().Perm()&0o111 == 0 {
+		if err == nil {
+			err = errors.New("execute permission is still missing")
+		}
+		return fmt.Errorf("gouiaocr: worker execute permission unavailable for %s: %w", path, err)
+	}
+	return nil
 }
 
 func prepareRuntimeConfig(path string, threads int) (string, string, error) {

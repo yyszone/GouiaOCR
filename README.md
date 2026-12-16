@@ -408,7 +408,41 @@ make build-go-all
 make package-linux-arm64 NATIVE_WORKER=/path/to/arm64/worker NATIVE_RUNTIME_DIR=/path/to/arm64/lib
 ```
 
-## 10. 版本与第三方说明
+## 10. Gouia 单文件运行时包
+
+Gouia 本身只需要复制一个与目标平台匹配的运行时压缩包。压缩包解压到 Gouia 程序根目录，自动得到 `bin/gouiaocr-ncnn-worker`、`bin/lib/` 和 `bin/gouiaocr-models.tar.gz`；不需要逐个复制模型文件，也不需要用户手动 `chmod`。
+
+Linux amd64（在当前 Linux amd64 构建机执行）：
+
+```bash
+make runtime-linux-amd64
+```
+
+输出：`dist/runtime-packages/gouiaocr-runtime-linux-amd64.tar.gz`。
+
+ARM32/ARMv7：在 ARMv7 Linux 设备上可直接执行：
+
+```bash
+make runtime-linux-arm32
+```
+
+这会在该 ARMv7 设备上原生构建 ncnn Worker、收集同架构运行库并生成单文件包。若从 x86 主机交叉打包，必须先准备 ARM32 C++ Worker 和 ARM32 运行库：
+
+```bash
+make runtime-linux-arm32 NATIVE_WORKER=/path/to/armhf/gouiaocr-ncnn-worker NATIVE_RUNTIME_DIR=/path/to/armhf/lib
+```
+
+Go ARM32 可交叉编译，但 C++ Worker、OpenCV、ncnn 和动态库必须为 ARM32 目标构建。单文件包不包含 glibc/ELF loader；目标 Linux 必须提供兼容的 glibc。
+
+解压到 Gouia 根目录：
+
+```bash
+tar -xzf gouiaocr-runtime-linux-amd64.tar.gz -C /path/to/Gouia
+```
+
+首次启动会自动修复 Worker 的 Unix 执行权限（如果文件系统允许），并自动校验/解压模型包到用户缓存。
+
+## 11. 版本与第三方说明
 
 当前源码版本见 `VERSION`。上游来源、固定 tag、依赖许可和模型来源见 `THIRD_PARTY.md`。如果升级 ncnn 或 PaddleOCR-ncnn-CPP，请保留 tag、更新构建补丁，并重新运行：
 

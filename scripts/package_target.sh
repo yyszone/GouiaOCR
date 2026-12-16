@@ -48,6 +48,10 @@ rm -rf "$OUT"
 mkdir -p "$OUT/bin"
 cp "$GO_BINARY" "$OUT/$APP_NAME"
 cp "$WORKER" "$OUT/bin/$WORKER_NAME"
+if [[ "$GOUIAOCR_GOOS" == linux ]]; then
+  # Some copy/zip tools drop the executable bit. Restore it in the release tree.
+  chmod 0755 "$OUT/bin/$WORKER_NAME"
+fi
 # Model files are architecture-independent: ship one identical bundle for every target.
 cp "$MODEL_BUNDLE" "$OUT/bin/gouiaocr-models.tar.gz"
 cp "$ROOT/README.md" "$ROOT/LICENSE" "$ROOT/NOTICE" "$OUT/"

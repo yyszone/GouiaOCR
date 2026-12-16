@@ -130,3 +130,23 @@ func TestNilEngineReturnsClosed(t *testing.T) {
 		t.Fatalf("Close on nil engine: %v", err)
 	}
 }
+
+func TestEnsureWorkerExecutableRepairsMode(t *testing.T) {
+	if os.PathSeparator == '\\' {
+		t.Skip("Unix execute bits do not apply on Windows")
+	}
+	path := filepath.Join(t.TempDir(), "worker")
+	if err := os.WriteFile(path, []byte("worker"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureWorkerExecutable(path); err != nil {
+		t.Fatal(err)
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode().Perm()&0o111 == 0 {
+		t.Fatalf("execute bits were not restored: %v", st.Mode().Perm())
+	}
+}

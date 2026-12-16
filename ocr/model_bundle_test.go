@@ -84,12 +84,24 @@ func TestExtractModelArchiveAndReuseCache(t *testing.T) {
 	// must transparently locate the archive and populate the user cache.
 	userCache := filepath.Join(root, "user-cache")
 	t.Setenv("XDG_CACHE_HOME", userCache)
-	resolved, err := resolveModelConfigPath(filepath.Join(root, "missing", "config.json"), archivePath)
+	// A partial source tree may have config.json but omit the large model weights.
+	// The resolver must prefer the verified archive rather than this incomplete directory.
+	incompleteDir := filepath.Join(root, "source-model")
+	if err := os.MkdirAll(incompleteDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(incompleteDir, "config.json"), files["config.json"], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := resolveModelConfigPath(filepath.Join(incompleteDir, "config.json"), archivePath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(resolved); err != nil {
 		t.Fatalf("resolved bundled config does not exist: %s: %v", resolved, err)
+	}
+	if filepath.Dir(resolved) == incompleteDir {
+		t.Fatalf("incomplete source config incorrectly shadowed the bundle: %s", resolved)
 	}
 	if !strings.Contains(resolved, filepath.Join("user-cache", "GouiaOCR", "models")) {
 		t.Fatalf("model was not extracted into the configured user cache: %s", resolved)

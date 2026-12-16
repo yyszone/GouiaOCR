@@ -12,7 +12,7 @@ ROUNDS ?= 3
 BIN ?= dist/gouiaocr
 PYTHON ?= $(if $(wildcard .venv/bin/python),.venv/bin/python,python3)
 
-.PHONY: help deps models model-check model-info model-bundle patch-memory native runtime-check build build-go test run serve bench bench-memory bench-compare bench-single bench-setup bench-bundle bench-model-bundle clean
+.PHONY: help deps models model-check model-info model-bundle patch-memory native runtime-check build build-go test run serve bench bench-memory bench-compare bench-single bench-setup bench-bundle bench-model-bundle runtime-linux-amd64 runtime-linux-arm64 runtime-linux-arm32 clean
 
 help:
 	@echo 'GouiaOCR Go + ncnn + PP-OCRv6 Tiny'
@@ -42,6 +42,9 @@ help:
 	@echo 'Other:'
 	@echo '  make test | make clean'
 	@echo '  make build-go-all'
+	@echo '  make runtime-linux-amd64         Build one Gouia runtime archive (worker + libs + model)'
+	@echo '  make runtime-linux-arm64         Package a prebuilt ARM64 worker/runtime'
+	@echo '  make runtime-linux-arm32         Build/package on ARMv7 host, or provide NATIVE_WORKER + NATIVE_RUNTIME_DIR'
 
 # Ubuntu/WSL helper. Native ncnn is built from source with Vulkan disabled.
 deps:
@@ -162,3 +165,30 @@ package-windows-arm64: build-go-windows-arm64 models model-bundle
 	GOUIAOCR_TARGET=windows-arm64 GOUIAOCR_GOOS=windows GOUIAOCR_GO_BINARY=$(ROOT)/dist/go/windows-arm64/gouiaocr.exe GOUIAOCR_NATIVE_WORKER="$(if $(NATIVE_WORKER),$(NATIVE_WORKER),$(ROOT)/native/out/windows-arm64/gouiaocr-ncnn-worker.exe)" GOUIAOCR_NATIVE_RUNTIME_DIR="$(NATIVE_RUNTIME_DIR)" GOUIAOCR_MODEL_DIR=$(ROOT)/$(MODEL_DIR) bash scripts/package_target.sh
 
 package-all: package-linux-amd64 package-linux-arm64 package-linux-arm32 package-windows-amd64 package-windows-arm64
+
+
+.PHONY: runtime-linux-amd64 runtime-linux-arm64 runtime-linux-arm32
+
+# One archive for copying into Gouia. Its contents are rooted at bin/.
+runtime-linux-amd64: models native model-bundle
+	GOUIAOCR_TARGET=linux-amd64 GOUIAOCR_NATIVE_WORKER=$(ROOT)/bin/gouiaocr-ncnn-worker GOUIAOCR_NATIVE_RUNTIME_DIR=$(ROOT)/bin/lib bash scripts/package_runtime_assets.sh
+
+runtime-linux-arm64: models model-bundle
+	@test -n "$(NATIVE_WORKER)" -a -n "$(NATIVE_RUNTIME_DIR)" || { echo 'ARM64 requires NATIVE_WORKER and NATIVE_RUNTIME_DIR for the ARM64 C++ worker/runtime.' >&2; exit 2; }
+	GOUIAOCR_TARGET=linux-arm64 GOUIAOCR_NATIVE_WORKER="$(NATIVE_WORKER)" GOUIAOCR_NATIVE_RUNTIME_DIR="$(NATIVE_RUNTIME_DIR)" bash scripts/package_runtime_assets.sh
+
+runtime-linux-arm32: models model-bundle
+	@if [[ -z "$(NATIVE_WORKER)" ]]; then \
+	  case "$$(uname -m)" in \
+	    armv7l|armv7*) \
+	      echo '[GouiaOCR] Native ARMv7 host detected; building ARM32 worker...'; \
+	      $(MAKE) --no-print-directory native; \
+	      ;; \
+	    *) echo 'ARM32 Worker cannot be created by Go cross-compilation alone. Run this target on an ARMv7 Linux host, or provide NATIVE_WORKER and NATIVE_RUNTIME_DIR from an ARM32 cross-build.' >&2; exit 2 ;; \
+	  esac; \
+	  WORKER_PATH="$(ROOT)/bin/gouiaocr-ncnn-worker"; RUNTIME_PATH="$(ROOT)/bin/lib"; \
+	else \
+	  test -n "$(NATIVE_RUNTIME_DIR)" || { echo 'When NATIVE_WORKER is supplied, NATIVE_RUNTIME_DIR must point to ARM32 shared libraries.' >&2; exit 2; }; \
+	  WORKER_PATH="$(NATIVE_WORKER)"; RUNTIME_PATH="$(NATIVE_RUNTIME_DIR)"; \
+	fi; \
+	GOUIAOCR_TARGET=linux-arm32 GOUIAOCR_NATIVE_WORKER="$$WORKER_PATH" GOUIAOCR_NATIVE_RUNTIME_DIR="$$RUNTIME_PATH" bash scripts/package_runtime_assets.sh
