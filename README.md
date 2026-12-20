@@ -437,7 +437,7 @@ Go ARM32 可交叉编译，但 C++ Worker、OpenCV、ncnn 和动态库必须为 
 解压到 Gouia 根目录：
 
 ```bash
-tar -xzf gouiaocr-runtime-linux-amd64.tar.gz -C /path/to/Gouia
+tar -xzf gouiaocr-runtime-linux-amd64.tar.gz
 ```
 
 首次启动会自动修复 Worker 的 Unix 执行权限（如果文件系统允许），并自动校验/解压模型包到用户缓存。
