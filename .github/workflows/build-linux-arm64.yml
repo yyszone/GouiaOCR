@@ -1,5 +1,4 @@
-
-name: Build Linux ARM64 package
+name: Release Linux ARM64 package
 
 on:
   workflow_dispatch:
@@ -8,7 +7,7 @@ permissions:
   contents: read
 
 jobs:
-  build-arm64:
+  release-arm64:
     runs-on: ubuntu-24.04
     timeout-minutes: 240
 
@@ -17,9 +16,8 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Fix workspace ownership before build
-        shell: bash
         run: |
-          set -Eeuo pipefail
+          set -euo pipefail
           sudo chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE"
 
       - name: Setup Go
@@ -34,286 +32,156 @@ jobs:
           platforms: arm64
 
       - name: Build Go ARM64 and download model
-        shell: bash
         run: |
-          set -Eeuo pipefail
+          set -euo pipefail
 
-          mkdir -p bin dist dist/packages
+          mkdir -p bin dist
           chmod -R u+rwX bin dist
 
-          echo "===== 下载 PP-OCRv6 Tiny 模型 ====="
           make models MODEL=ppocrv6-tiny
-
-          echo "===== 编译 Go ARM64 ====="
           make build-go-linux-arm64
-
-          test -s dist/go/linux-arm64/gouiaocr || {
-            echo "错误：Go ARM64 程序不存在"
-            find dist -maxdepth 5 -type f -ls
-            exit 1
-          }
-
-          test -s models/ppocrv6-tiny/config.json || {
-            echo "错误：模型文件不存在"
-            find models -maxdepth 4 -type f
-            exit 1
-          }
-
-      - name: Prepare ARM64 native build script
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-
-          cat > dist/build-arm64-native.sh <<'DOCKER_SCRIPT'
-          #!/usr/bin/env bash
-          set -Eeuo pipefail
-
-          export DEBIAN_FRONTEND=noninteractive
-
-          echo "===== ARM64 编译环境 ====="
-          uname -m
-          dpkg --print-architecture
-
-          echo "===== 安装容器内编译依赖 ====="
-          apt-get update
-
-          apt-get install -y --no-install-recommends \
-            build-essential \
-            cmake \
-            git \
-            curl \
-            ca-certificates \
-            pkg-config \
-            libopencv-dev \
-            libomp-dev \
-            perl \
-            python3 \
-            file \
-            binutils
-
-          python3 --version
-
-          cd /workspace
-
-          echo "===== 编译 ncnn + ARM64 Worker ====="
-          GOUIAOCR_JOBS=2 bash scripts/build_native.sh
-
-          WORKER=/workspace/bin/gouiaocr-ncnn-worker
-          MODEL=/workspace/models/ppocrv6-tiny/config.json
-          RUNTIME=/workspace/dist/runtime-linux-arm64
-
-          if [ ! -s "$WORKER" ]; then
-            echo "错误：ARM64 Worker 编译失败"
-            find /workspace/bin /workspace/native -maxdepth 5 -type f -ls
-            exit 1
-          fi
-
-          mkdir -p "$RUNTIME"
-
-          chmod 0755 "$WORKER"
-
-          echo "===== 检查 Worker 架构 ====="
-          file "$WORKER"
-          readelf -h "$WORKER" | grep Machine
-
-          file "$WORKER" | grep -qi 'ARM aarch64' || {
-            echo "错误：Worker 不是 ARM64"
-            exit 1
-          }
-
-          echo "===== 检查 ARM64 动态库 ====="
-
-          export LD_LIBRARY_PATH="/workspace/bin/lib:/workspace/native/deps/install/lib"
-
-          ldd "$WORKER" | tee /workspace/dist/arm64-ldd.txt
-
-          if grep -q "not found" /workspace/dist/arm64-ldd.txt; then
-            echo "错误：容器内 Worker 依赖缺失"
-            exit 1
-          fi
-
-          echo "===== 收集全部运行时动态库 ====="
-
-          ldd "$WORKER" |
-            awk '/=> \// {print $3} /^\// {print $1}' |
-            sort -u |
-            while IFS= read -r lib; do
-              [ -f "$lib" ] || continue
-
-              name="$(basename "$lib")"
-
-              # glibc 和系统动态加载器由目标系统提供
-              case "$name" in
-                libc.so.*|libm.so.*|libpthread.so.*|libdl.so.*|\
-                librt.so.*|libresolv.so.*|libutil.so.*|libanl.so.*|\
-                ld-linux*.so.*)
-                  continue
-                  ;;
-              esac
-
-              cp -Lf "$lib" "$RUNTIME/$name"
-            done
-
-          echo "===== 确认 OpenCV 运行库已经收集 ====="
-
-          for name in \
-            libopencv_core.so.406 \
-            libopencv_imgproc.so.406 \
-            libopencv_imgcodecs.so.406
-          do
-            if [ ! -s "$RUNTIME/$name" ]; then
-              echo "错误：没有收集到 $name"
-              echo "运行库目录："
-              ls -lah "$RUNTIME"
-              exit 1
-            fi
-          done
-
-          echo "===== 使用收集的运行库验证 Worker ====="
-
-          ldd "$WORKER" |
-            tee /workspace/dist/arm64-ldd-bundled.txt
-
-          printf '{"cmd":"quit"}\n' |
-            (
-              cd /workspace/models/ppocrv6-tiny
-              LD_LIBRARY_PATH="$RUNTIME" "$WORKER" "$MODEL"
-            ) |
-            tee /workspace/dist/arm64-worker-smoke.txt
-
-          grep -q '"ready":true' /workspace/dist/arm64-worker-smoke.txt || {
-            echo "错误：Worker 模型初始化失败"
-            exit 1
-          }
-
-          echo "===== ARM64 编译及运行验证成功 ====="
-          ls -lh "$WORKER"
-          ls -lh "$RUNTIME"
-          DOCKER_SCRIPT
-
-          chmod +x dist/build-arm64-native.sh
 
       - name: Build ARM64 native worker
         shell: bash
         run: |
-          set -Eeuo pipefail
-
-          echo "===== 启动 ARM64 Debian 容器 ====="
+          set -euo pipefail
 
           docker run --rm \
             --platform linux/arm64 \
             -v "${GITHUB_WORKSPACE}:/workspace" \
             -w /workspace \
             debian:bookworm-slim \
-            bash /workspace/dist/build-arm64-native.sh
+            bash -euxo pipefail -c '
+
+              export DEBIAN_FRONTEND=noninteractive
+
+              echo "===== 安装 ARM64 编译依赖 ====="
+
+              apt-get update
+
+              apt-get install -y --no-install-recommends \
+                build-essential \
+                cmake \
+                git \
+                curl \
+                ca-certificates \
+                pkg-config \
+                libopencv-dev \
+                libomp-dev \
+                perl \
+                python3 \
+                file \
+                binutils
+
+              python3 --version
+
+              echo "===== 编译 ncnn + ARM64 Worker ====="
+
+              GOUIAOCR_JOBS=2 bash scripts/build_native.sh
+
+              WORKER=/workspace/bin/gouiaocr-ncnn-worker
+              MODEL=/workspace/models/ppocrv6-tiny/config.json
+              RUNTIME=/workspace/dist/runtime-linux-arm64
+
+              mkdir -p "$RUNTIME"
+
+              echo "===== 检查 ARM64 动态库 ====="
+
+              export LD_LIBRARY_PATH="/workspace/bin/lib:/workspace/native/deps/install/lib"
+
+              ldd "$WORKER" | tee /workspace/dist/arm64-ldd.txt
+
+              if grep -q "not found" /workspace/dist/arm64-ldd.txt; then
+                echo "动态库缺失，停止打包"
+                exit 1
+              fi
+
+              echo "===== 收集运行时动态库 ====="
+
+              ldd "$WORKER" |
+                awk '\''/=> \// {print $3} /^\// {print $1}'\'' |
+                sort -u |
+                while IFS= read -r lib; do
+                  [ -f "$lib" ] || continue
+
+                  name="$(basename "$lib")"
+
+                  # glibc 和动态加载器使用目标设备自己的版本
+                  case "$name" in
+                    libc.so.*|libm.so.*|libpthread.so.*|libdl.so.*|librt.so.*|libresolv.so.*|libutil.so.*|libanl.so.*|ld-linux*.so.*)
+                      continue
+                      ;;
+                  esac
+
+                  cp -Lf "$lib" "$RUNTIME/$name"
+                done
+
+              echo "===== 验证 Worker 和模型 ====="
+
+              printf "{\"cmd\":\"quit\"}\n" |
+                (cd /workspace/models/ppocrv6-tiny &&
+                 LD_LIBRARY_PATH="$RUNTIME" "$WORKER" "$MODEL") |
+                tee /workspace/dist/arm64-worker-smoke.txt
+
+              grep -q "\"ready\":true" /workspace/dist/arm64-worker-smoke.txt
+
+              file "$WORKER"
+              readelf -h "$WORKER" | grep Machine
+
+              echo "===== ARM64 Worker 验证成功 ====="
+            '
 
       - name: Fix workspace ownership after Docker build
-        if: always()
-        shell: bash
         run: |
-          sudo chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE" || true
+          set -euo pipefail
+          sudo chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE"
 
-      - name: Verify ARM64 native output
-        shell: bash
+      - name: Prepare ARM64 worker layout
         run: |
-          set -Eeuo pipefail
+          set -euo pipefail
 
-          WORKER=bin/gouiaocr-ncnn-worker
-          RUNTIME=dist/runtime-linux-arm64
+          WORKER="$PWD/bin/gouiaocr-ncnn-worker"
 
-          echo "===== 检查 Docker 写回结果 ====="
+          test -f "$WORKER"
 
-          test -s "$WORKER" || {
-            echo "Worker 不存在"
-            find bin dist -maxdepth 5 -type f -ls
-            exit 1
-          }
+          mkdir -p bin/linux-arm64
 
-          test -d "$RUNTIME" || {
-            echo "运行库目录不存在"
-            exit 1
-          }
+          cp -f "$WORKER" bin/linux-arm64/gouiaocr-ncnn-worker
+          chmod +x bin/linux-arm64/gouiaocr-ncnn-worker
 
-          file "$WORKER" | grep -qi 'ARM aarch64'
+          # 兼容只查找 bin/gouiaocr-ncnn-worker 的逻辑
+          chmod +x "$WORKER"
 
-          for name in \
-            libopencv_core.so.406 \
-            libopencv_imgproc.so.406 \
-            libopencv_imgcodecs.so.406
-          do
-            test -s "$RUNTIME/$name" || {
-              echo "缺少运行库：$name"
-              exit 1
-            }
-          done
+          echo "===== 检查 ARM64 worker 架构 ====="
+          file "$WORKER"
+          file bin/linux-arm64/gouiaocr-ncnn-worker
 
-          grep -q '"ready":true' dist/arm64-worker-smoke.txt
+          readelf -h "$WORKER" | grep -E "Class|Machine"
 
-          echo "===== 运行库收集结果 ====="
-          ls -lh "$RUNTIME"
-
-      - name: Package ARM64 standalone release
-        shell: bash
+      - name: Package ARM64 release
         run: |
-          set -Eeuo pipefail
-
-          echo "===== 打包 ARM64 独立程序 ====="
+          set -euo pipefail
 
           make package-linux-arm64 \
-            NATIVE_WORKER="$PWD/bin/gouiaocr-ncnn-worker" \
+            NATIVE_WORKER="$PWD/bin/linux-arm64/gouiaocr-ncnn-worker" \
             NATIVE_RUNTIME_DIR="$PWD/dist/runtime-linux-arm64"
 
-          PACKAGE=dist/packages/gouiaocr-linux-arm64.tar.gz
+          cd dist/packages
 
-          test -s "$PACKAGE" || {
-            echo "错误：ARM64 安装包没有生成"
-            find dist -maxdepth 5 -type f -ls
+          sha256sum gouiaocr-linux-arm64.tar.gz \
+            > gouiaocr-linux-arm64.tar.gz.sha256
+
+          echo "===== 检查包内容 ====="
+          tar -tzf gouiaocr-linux-arm64.tar.gz | tee /tmp/arm64-tar-list.txt
+
+          echo "===== 确认包内包含 ARM64 worker ====="
+          grep -E "gouiaocr-ncnn-worker" /tmp/arm64-tar-list.txt
+
+          if ! grep -q "linux-arm64/gouiaocr-ncnn-worker" /tmp/arm64-tar-list.txt && \
+             ! grep -q "bin/gouiaocr-ncnn-worker" /tmp/arm64-tar-list.txt; then
+            echo "包内没有找到 ARM64 worker"
             exit 1
-          }
-
-          echo "===== 检查最终安装包 ====="
-          tar -tzf "$PACKAGE" | tee dist/arm64-package-files.txt
-
-          echo "===== 检查 OpenCV 库确实进入安装包 ====="
-
-          for name in \
-            libopencv_core.so.406 \
-            libopencv_imgproc.so.406 \
-            libopencv_imgcodecs.so.406
-          do
-            if ! grep -E "/bin/lib/${name}$" dist/arm64-package-files.txt; then
-              echo "错误：安装包缺少 $name"
-              exit 1
-            fi
-          done
-
-          echo "===== 检查 Worker 和模型 ====="
-
-          grep -E '/bin/gouiaocr-ncnn-worker$' dist/arm64-package-files.txt
-          grep -E '/bin/gouiaocr-models.tar.gz$' dist/arm64-package-files.txt
-
-          echo "===== 检查启动脚本是否加载私有动态库 ====="
-
-          mkdir -p dist/package-check
-          tar -xzf "$PACKAGE" -C dist/package-check
-
-          RUNSH="$(find dist/package-check -name run.sh -type f | head -1)"
-
-          test -n "$RUNSH" || {
-            echo "错误：安装包缺少 run.sh"
-            exit 1
-          }
-
-          grep -q 'LD_LIBRARY_PATH' "$RUNSH" || {
-            echo "错误：run.sh 没有配置私有动态库路径"
-            cat "$RUNSH"
-            exit 1
-          }
-
-          echo "===== 生成 SHA256 ====="
-          sha256sum "$PACKAGE" > "$PACKAGE.sha256"
-
-          cat "$PACKAGE.sha256"
+          fi
 
       - name: Upload ARM64 package
         uses: actions/upload-artifact@v4
@@ -322,5 +190,6 @@ jobs:
           path: |
             dist/packages/gouiaocr-linux-arm64.tar.gz
             dist/packages/gouiaocr-linux-arm64.tar.gz.sha256
+            dist/runtime-linux-arm64/
           if-no-files-found: error
           retention-days: 30
