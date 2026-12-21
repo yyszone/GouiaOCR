@@ -145,11 +145,10 @@ jobs:
           test -f "$WORKER"
 
           mkdir -p bin/linux-arm64
-
           cp -f "$WORKER" bin/linux-arm64/gouiaocr-ncnn-worker
           chmod +x bin/linux-arm64/gouiaocr-ncnn-worker
 
-          # 兼容只查找 bin/gouiaocr-ncnn-worker 的逻辑
+          # 同时保留 bin/gouiaocr-ncnn-worker，兼容按 bin/ 查找的逻辑
           chmod +x "$WORKER"
 
           echo "===== 检查 ARM64 worker 架构 ====="
@@ -174,14 +173,27 @@ jobs:
           echo "===== 检查包内容 ====="
           tar -tzf gouiaocr-linux-arm64.tar.gz | tee /tmp/arm64-tar-list.txt
 
-          echo "===== 确认包内包含 ARM64 worker ====="
-          grep -E "gouiaocr-ncnn-worker" /tmp/arm64-tar-list.txt
+          echo "===== 确认包内关键文件 ====="
 
-          if ! grep -q "linux-arm64/gouiaocr-ncnn-worker" /tmp/arm64-tar-list.txt && \
-             ! grep -q "bin/gouiaocr-ncnn-worker" /tmp/arm64-tar-list.txt; then
-            echo "包内没有找到 ARM64 worker"
+          # 必须包含 ARM64 worker
+          if ! grep -q "gouiaocr-ncnn-worker" /tmp/arm64-tar-list.txt; then
+            echo "包内没有找到 gouiaocr-ncnn-worker"
             exit 1
           fi
+
+          # 必须包含 Go 主程序
+          if ! grep -q "gouiaocr" /tmp/arm64-tar-list.txt; then
+            echo "包内没有找到 gouiaocr 主程序"
+            exit 1
+          fi
+
+          # 必须包含模型目录
+          if ! grep -q "models/ppocrv6-tiny" /tmp/arm64-tar-list.txt; then
+            echo "包内没有找到 models/ppocrv6-tiny"
+            exit 1
+          fi
+
+          echo "===== 包内容检查通过 ====="
 
       - name: Upload ARM64 package
         uses: actions/upload-artifact@v4
@@ -190,6 +202,5 @@ jobs:
           path: |
             dist/packages/gouiaocr-linux-arm64.tar.gz
             dist/packages/gouiaocr-linux-arm64.tar.gz.sha256
-            dist/runtime-linux-arm64/
           if-no-files-found: error
           retention-days: 30
