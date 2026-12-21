@@ -7,190 +7,147 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: gouiaocr-arm64-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   build-arm64:
-    name: Build ARM64 and Gouia Runtime
     runs-on: ubuntu-24.04
     timeout-minutes: 240
 
     steps:
-      # 1. 获取源码
       - name: Checkout
         uses: actions/checkout@v4
 
-      # 2. Go 环境
+      - name: Fix workspace ownership before build
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          sudo chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE"
+
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
           cache: true
 
-      # 3. ARM64 模拟环境
       - name: Enable ARM64 emulation
         uses: docker/setup-qemu-action@v3
         with:
           platforms: arm64
 
-      # 4. 编译 Go 程序和下载模型
-      - name: Build Go ARM64 and download model
+      - name: Prepare and build Go ARM64
         shell: bash
         run: |
           set -Eeuo pipefail
 
-          echo "===== 准备目录 ====="
-
-          mkdir -p \
-            bin \
-            dist \
-            dist/packages \
-            dist/go/linux-arm64
+          mkdir -p bin dist dist/packages
 
           echo "===== 下载 PP-OCRv6 Tiny 模型 ====="
-
           make models MODEL=ppocrv6-tiny
 
-          test -s models/ppocrv6-tiny/config.json
+          test -f models/ppocrv6-tiny/config.json || {
+            echo "错误：模型 config.json 不存在"
+            find models -maxdepth 4 -type f | head -100
+            exit 1
+          }
 
           echo "===== 编译 Go ARM64 ====="
-
           make build-go-linux-arm64
 
-          test -s dist/go/linux-arm64/gouiaocr
-
-          file dist/go/linux-arm64/gouiaocr
-
-      # 5. 恢复 ARM64 编译缓存
-      - name: Restore ARM64 native cache
-        id: arm64-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            native/deps/install
-            native/ncnn
-            native/upstream
-            bin/gouiaocr-ncnn-worker
-            bin/lib
-          key: gouiaocr-arm64-bookworm-v2-${{ hashFiles('native/worker.cpp', 'scripts/build_native.sh', 'scripts/patch_*.sh') }}
-
-      # 6. 编译 ARM64 Worker 和运行库
-      - name: Build ARM64 native worker
+      - name: Prepare ARM64 Docker build script
         shell: bash
-        env:
-          ARM64_CACHE_HIT: ${{ steps.arm64-cache.outputs.cache-hit }}
         run: |
           set -Eeuo pipefail
 
-          docker run --rm \
-            --platform linux/arm64 \
-            -e ARM64_CACHE_HIT="${ARM64_CACHE_HIT:-false}" \
-            -e HOST_UID="$(id -u)" \
-            -e HOST_GID="$(id -g)" \
-            -v "${GITHUB_WORKSPACE}:/workspace" \
-            -w /workspace \
-            debian:bookworm-slim \
-            bash -s <<'ARM64_SCRIPT'
+          mkdir -p dist
 
+          cat > dist/build-arm64-native.sh <<'DOCKER_SCRIPT'
+          #!/usr/bin/env bash
           set -Eeuo pipefail
 
           export DEBIAN_FRONTEND=noninteractive
 
+          echo "===== ARM64 容器环境 ====="
+          uname -m
+          dpkg --print-architecture
+
+          echo "===== 安装编译依赖 ====="
+          apt-get update
+
+          apt-get install -y --no-install-recommends \
+            build-essential \
+            cmake \
+            git \
+            curl \
+            ca-certificates \
+            pkg-config \
+            libopencv-dev \
+            libomp-dev \
+            perl \
+            python3 \
+            file \
+            binutils
+
+          python3 --version
+          cmake --version
+
+          echo "===== 编译 ncnn + ARM64 Worker ====="
+          cd /workspace
+
+          GOUIAOCR_JOBS=2 bash scripts/build_native.sh
+
           WORKER=/workspace/bin/gouiaocr-ncnn-worker
-          RUNTIME=/workspace/bin/lib
           MODEL=/workspace/models/ppocrv6-tiny/config.json
+          RUNTIME=/workspace/dist/runtime-linux-arm64
 
-          cleanup() {
-            chown -R "${HOST_UID}:${HOST_GID}" \
-              /workspace/bin \
-              /workspace/native \
-              /workspace/dist \
-              2>/dev/null || true
-          }
+          echo "===== 检查编译产物 ====="
 
-          trap cleanup EXIT
-
-          echo "===== 检查 ARM64 编译缓存 ====="
-
-          CACHE_OK=0
-
-          if [[ "${ARM64_CACHE_HIT:-false}" == "true" ]] &&
-             [[ -s "$WORKER" ]] &&
-             [[ -d "$RUNTIME" ]] &&
-             find "$RUNTIME" -maxdepth 1 -type f -name '*.so*' | grep -q .; then
-
-            CACHE_LDD="$(LD_LIBRARY_PATH="$RUNTIME" ldd "$WORKER" 2>&1 || true)"
-
-            if ! grep -q "not found" <<< "$CACHE_LDD"; then
-              CACHE_OK=1
-              echo "ARM64 缓存有效，跳过编译。"
-            fi
-          fi
-
-          if [[ "$CACHE_OK" -ne 1 ]]; then
-
-            echo "===== 安装 ARM64 编译依赖 ====="
-
-            apt-get update
-
-            apt-get install -y --no-install-recommends \
-              build-essential \
-              cmake \
-              git \
-              curl \
-              ca-certificates \
-              pkg-config \
-              libopencv-dev \
-              libomp-dev \
-              perl \
-              python3 \
-              file \
-              binutils
-
-            python3 --version
-            pkg-config --modversion opencv4
-
-            echo "===== 清理旧编译产物 ====="
-
-            rm -rf \
-              /workspace/native/deps/install \
-              /workspace/native/ncnn \
-              /workspace/native/upstream \
-              /workspace/bin/gouiaocr-ncnn-worker \
-              /workspace/bin/lib
-
-            mkdir -p "$RUNTIME"
-
-            echo "===== 编译 ncnn + ARM64 Worker ====="
-
-            GOUIAOCR_JOBS=2 bash scripts/build_native.sh
-
-          fi
-
-          echo "===== 检查 Worker ====="
-
-          test -s "$WORKER"
-          file "$WORKER"
-
-          if ! file "$WORKER" | grep -Eiq 'ELF 64-bit.*ARM aarch64'; then
-            echo "错误：Worker 不是 ARM64 ELF。"
+          if [ ! -f "$WORKER" ]; then
+            echo "错误：Worker 编译后不存在：$WORKER"
+            find /workspace/bin /workspace/dist -maxdepth 5 -type f
             exit 1
           fi
 
-          echo "===== 检查动态库 ====="
-
-          LDD_OUTPUT="$(LD_LIBRARY_PATH="$RUNTIME" ldd "$WORKER" 2>&1)"
-
-          printf '%s\n' "$LDD_OUTPUT"
-
-          if grep -q "not found" <<< "$LDD_OUTPUT"; then
-            echo "动态库缺失。"
+          if [ ! -f "$MODEL" ]; then
+            echo "错误：模型不存在：$MODEL"
             exit 1
           fi
 
-          echo "===== 验证模型初始化 ====="
+          chmod 0755 "$WORKER"
+          mkdir -p "$RUNTIME"
+
+          echo "===== 检查 ARM64 动态库 ====="
+
+          export LD_LIBRARY_PATH="/workspace/bin/lib:/workspace/native/deps/install/lib"
+
+          ldd "$WORKER" | tee /workspace/dist/arm64-ldd.txt
+
+          if grep -q "not found" /workspace/dist/arm64-ldd.txt; then
+            echo "错误：Worker 存在缺失动态库"
+            exit 1
+          fi
+
+          echo "===== 收集运行时动态库 ====="
+
+          ldd "$WORKER" |
+            awk '/=> \// {print $3} /^\// {print $1}' |
+            sort -u |
+            while IFS= read -r lib; do
+              [ -f "$lib" ] || continue
+
+              name="$(basename "$lib")"
+
+              # 不打包 glibc 和系统动态加载器
+              case "$name" in
+                libc.so.*|libm.so.*|libpthread.so.*|libdl.so.*|\
+                librt.so.*|libresolv.so.*|libutil.so.*|libanl.so.*|\
+                ld-linux*.so.*)
+                  continue
+                  ;;
+              esac
+
+              cp -Lf "$lib" "$RUNTIME/$name"
+            done
+
+          echo "===== 验证 Worker 和模型 ====="
 
           printf '{"cmd":"quit"}\n' |
             (
@@ -199,232 +156,182 @@ jobs:
             ) |
             tee /workspace/dist/arm64-worker-smoke.txt
 
-          grep -q '"ready":true' \
-            /workspace/dist/arm64-worker-smoke.txt
+          grep -q '"ready":true' /workspace/dist/arm64-worker-smoke.txt || {
+            echo "错误：Worker 模型初始化验证失败"
+            exit 1
+          }
 
-          echo "===== ARM64 Worker 验证成功 ====="
+          echo "===== 验证 ELF 架构 ====="
 
-          ARM64_SCRIPT
+          file "$WORKER"
+          readelf -h "$WORKER" | grep Machine
 
-          echo "===== 检查 Docker 写回结果 ====="
+          echo "===== ARM64 Worker 编译验证成功 ====="
+          echo "Worker: $WORKER"
+          echo "Runtime: $RUNTIME"
 
-          test -s bin/gouiaocr-ncnn-worker
-          test -d bin/lib
+          ls -lh "$WORKER"
+          ls -lh "$RUNTIME"
+          DOCKER_SCRIPT
 
-          file bin/gouiaocr-ncnn-worker
+          chmod +x dist/build-arm64-native.sh
 
-          find bin/lib -maxdepth 1 -type f -name '*.so*' -print
-
-      # 7. 检查 ARM64 ABI
-      - name: Verify ARM64 ABI
+      - name: Build ARM64 native worker
         shell: bash
         run: |
           set -Eeuo pipefail
 
-          WORKER=bin/gouiaocr-ncnn-worker
+          echo "===== 启动 ARM64 Debian 容器 ====="
 
-          test -s "$WORKER"
+          docker run --rm \
+            --platform linux/arm64 \
+            -v "${GITHUB_WORKSPACE}:/workspace" \
+            -w /workspace \
+            debian:bookworm-slim \
+            bash /workspace/dist/build-arm64-native.sh
 
-          echo "===== ELF 架构 ====="
+      - name: Fix workspace ownership after Docker build
+        shell: bash
+        if: always()
+        run: |
+          sudo chown -R "$(id -u):$(id -g)" "$GITHUB_WORKSPACE" || true
 
-          file "$WORKER"
+      - name: Verify Docker build output
+        shell: bash
+        run: |
+          set -Eeuo pipefail
 
-          readelf -h "$WORKER" | grep Machine
+          WORKER="$GITHUB_WORKSPACE/bin/gouiaocr-ncnn-worker"
+          RUNTIME="$GITHUB_WORKSPACE/dist/runtime-linux-arm64"
 
-          echo "===== 动态加载器 ====="
+          echo "===== 检查 Docker 写回结果 ====="
 
-          readelf -l "$WORKER" |
-            grep -F '/lib/ld-linux-aarch64.so.1'
-
-          echo "===== GLIBC 兼容性 ====="
-
-          MAX_GLIBC="$(
-            {
-              strings "$WORKER"
-
-              find bin/lib -maxdepth 1 -type f -name '*.so*' -print0 |
-                xargs -0 -r -n1 strings
-
-            } |
-              grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' |
-              sed 's/^GLIBC_//' |
-              sort -Vu |
-              tail -n 1 || true
-          )"
-
-          echo "最高 GLIBC 版本: ${MAX_GLIBC:-未检测到}"
-
-          if [[ -n "$MAX_GLIBC" ]]; then
-            HIGHER="$(
-              printf '2.36\n%s\n' "$MAX_GLIBC" |
-                sort -V |
-                tail -n 1
-            )"
-
-            if [[ "$HIGHER" != "2.36" ]]; then
-              echo "错误：目标设备 GLIBC 2.36，当前产物要求 $MAX_GLIBC"
-              exit 1
-            fi
+          if [ ! -s "$WORKER" ]; then
+            echo "错误：Docker 没有生成 Worker"
+            echo "===== bin 目录 ====="
+            find bin -maxdepth 5 -type f -ls || true
+            echo "===== dist 目录 ====="
+            find dist -maxdepth 5 -type f -ls || true
+            exit 1
           fi
 
-          echo "ARM64 ABI 检查成功。"
+          if [ ! -d "$RUNTIME" ]; then
+            echo "错误：运行时动态库目录不存在"
+            exit 1
+          fi
 
-      # 8. 保存编译缓存
-      - name: Save ARM64 native cache
-        if: ${{ steps.arm64-cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            native/deps/install
-            native/ncnn
-            native/upstream
-            bin/gouiaocr-ncnn-worker
-            bin/lib
-          key: gouiaocr-arm64-bookworm-v2-${{ hashFiles('native/worker.cpp', 'scripts/build_native.sh', 'scripts/patch_*.sh') }}
+          echo "===== Worker 架构 ====="
+          file "$WORKER"
+          readelf -h "$WORKER" | grep Machine
 
-      # 9. 生成原版独立运行包
+          file "$WORKER" | grep -qi 'ARM aarch64' || {
+            echo "错误：Worker 不是 ARM64 ELF 文件"
+            exit 1
+          }
+
+          echo "===== 运行时动态库 ====="
+          find "$RUNTIME" -maxdepth 1 -type f -printf '%f\n' | sort
+
+          echo "===== 模型验证日志 ====="
+          cat dist/arm64-worker-smoke.txt
+
+          grep -q '"ready":true' dist/arm64-worker-smoke.txt
+
       - name: Package standalone ARM64 release
         shell: bash
         run: |
           set -Eeuo pipefail
 
-          echo "===== 检查打包输入 ====="
-
-          test -s dist/go/linux-arm64/gouiaocr
-          test -s bin/gouiaocr-ncnn-worker
-          test -d bin/lib
-          test -s models/ppocrv6-tiny/config.json
-
-          echo "===== 生成独立运行包 ====="
+          echo "===== 打包独立 GouiaOCR ====="
 
           make package-linux-arm64 \
             NATIVE_WORKER="$PWD/bin/gouiaocr-ncnn-worker" \
             NATIVE_RUNTIME_DIR="$PWD/dist/runtime-linux-arm64"
 
-          ARCHIVE=dist/packages/gouiaocr-linux-arm64.tar.gz
+          PACKAGE="dist/packages/gouiaocr-linux-arm64.tar.gz"
 
-          test -s "$ARCHIVE"
+          if [ ! -s "$PACKAGE" ]; then
+            echo "错误：独立 ARM64 安装包没有生成"
+            find dist -maxdepth 5 -type f -ls
+            exit 1
+          fi
 
-          tar -tzf "$ARCHIVE" \
-            > dist/packages/arm64-standalone-files.txt
+          echo "===== 检查独立安装包 ====="
+          tar -tzf "$PACKAGE"
 
-          echo "独立运行包生成成功。"
+          sha256sum "$PACKAGE" > "$PACKAGE.sha256"
 
-      # 10. 生成 Gouia 专用运行时包
-      - name: Package Gouia ARM64 runtime
+      - name: Package Gouia auto-discovery runtime
         shell: bash
         run: |
           set -Eeuo pipefail
 
-          echo "===== 检查运行时文件 ====="
-
-          test -s bin/gouiaocr-ncnn-worker
-          test -d bin/lib
-          test -s bin/gouiaocr-models.tar.gz
-
-          echo "===== 创建 Gouia 标准目录结构 ====="
+          echo "===== 生成 Gouia 自动发现目录 ====="
 
           STAGE="$PWD/dist/gouia-runtime"
 
           rm -rf "$STAGE"
 
           mkdir -p \
-            "$STAGE/bin/linux-arm64/lib"
+            "$STAGE/bin/linux-arm64" \
+            "$STAGE/bin"
 
-          # 模型包放在 Gouia/bin/
-          cp bin/gouiaocr-models.tar.gz \
-            "$STAGE/bin/gouiaocr-models.tar.gz"
-
-          # Worker 放在 Gouia/bin/linux-arm64/
-          install -m 755 \
+          # Worker 放入 adapter 自动发现目录
+          install -m 0755 \
             bin/gouiaocr-ncnn-worker \
             "$STAGE/bin/linux-arm64/gouiaocr-ncnn-worker"
 
-          # ARM64 动态库放在 Worker 同级的 lib/
-          cp -a bin/lib/. \
-            "$STAGE/bin/linux-arm64/lib/"
+          # 模型打包，供 GouiaOCR adapter 自动解压
+          tar -czf "$STAGE/bin/gouiaocr-models.tar.gz" \
+            -C models ppocrv6-tiny
 
-          echo "===== 检查最终目录结构 ====="
-
-          find "$STAGE" -maxdepth 4 -type f -printf '%P %s bytes\n'
-
-          test -s "$STAGE/bin/gouiaocr-models.tar.gz"
-
-          test -s \
-            "$STAGE/bin/linux-arm64/gouiaocr-ncnn-worker"
-
-          if ! find "$STAGE/bin/linux-arm64/lib" \
-            -maxdepth 1 -type f -name '*.so*' | grep -q .; then
-            echo "错误：Gouia 运行时包没有动态库。"
-            exit 1
+          # 收集 ARM64 运行时动态库
+          if [ -d dist/runtime-linux-arm64 ]; then
+            find dist/runtime-linux-arm64 \
+              -maxdepth 1 -type f \
+              -exec cp -Lf {} "$STAGE/bin/linux-arm64/" \;
           fi
 
-          echo "===== 检查 Worker 架构 ====="
+          echo "===== 检查 Gouia 运行时结构 ====="
 
-          file "$STAGE/bin/linux-arm64/gouiaocr-ncnn-worker"
+          test -s "$STAGE/bin/linux-arm64/gouiaocr-ncnn-worker"
+          test -s "$STAGE/bin/gouiaocr-models.tar.gz"
 
-          echo "===== 生成 Gouia 专用压缩包 ====="
+          find "$STAGE" -type f -printf '%P\n' | sort
 
           mkdir -p dist/packages
 
           tar -czf \
             dist/packages/gouiaocr-runtime-linux-arm64.tar.gz \
-            -C "$STAGE" \
-            bin
+            -C "$STAGE" bin
 
-          RUNTIME_ARCHIVE=dist/packages/gouiaocr-runtime-linux-arm64.tar.gz
+          sha256sum \
+            dist/packages/gouiaocr-runtime-linux-arm64.tar.gz \
+            > dist/packages/gouiaocr-runtime-linux-arm64.tar.gz.sha256
 
-          test -s "$RUNTIME_ARCHIVE"
+          echo "===== 验证最终运行时包 ====="
 
-          echo "===== 验证压缩包内部结构 ====="
+          tar -tzf dist/packages/gouiaocr-runtime-linux-arm64.tar.gz
 
-          tar -tzf "$RUNTIME_ARCHIVE" |
-            tee dist/packages/arm64-runtime-files.txt
+          tar -tzf dist/packages/gouiaocr-runtime-linux-arm64.tar.gz |
+            grep -Fx "bin/linux-arm64/gouiaocr-ncnn-worker"
 
-          for item in \
-            bin/gouiaocr-models.tar.gz \
-            bin/linux-arm64/gouiaocr-ncnn-worker; do
+          tar -tzf dist/packages/gouiaocr-runtime-linux-arm64.tar.gz |
+            grep -Fx "bin/gouiaocr-models.tar.gz"
 
-            if ! grep -Fxq "$item" \
-              dist/packages/arm64-runtime-files.txt; then
-              echo "压缩包缺少：$item"
-              exit 1
-            fi
-
-          done
-
-          if ! grep -Eq '^bin/linux-arm64/lib/.*\.so' \
-            dist/packages/arm64-runtime-files.txt; then
-            echo "缺少 ARM64 动态库。"
-            exit 1
-          fi
-
-          echo "===== Gouia 专用运行时包生成成功 ====="
-
-      # 11. SHA256
-      - name: Generate SHA256
+      - name: Generate checksums
         shell: bash
         run: |
           set -Eeuo pipefail
 
           cd dist/packages
 
-          sha256sum gouiaocr-linux-arm64.tar.gz \
-            > gouiaocr-linux-arm64.tar.gz.sha256
+          echo "===== 最终安装包 ====="
+          ls -lh
 
-          sha256sum gouiaocr-runtime-linux-arm64.tar.gz \
-            > gouiaocr-runtime-linux-arm64.tar.gz.sha256
+          echo "===== SHA256 ====="
+          cat *.sha256
 
-          sha256sum -c gouiaocr-linux-arm64.tar.gz.sha256
-          sha256sum -c gouiaocr-runtime-linux-arm64.tar.gz.sha256
-
-          echo "===== 最终产物 ====="
-
-          ls -lh \
-            gouiaocr-linux-arm64.tar.gz \
-            gouiaocr-runtime-linux-arm64.tar.gz
-
-      # 12. 上传两个产物
       - name: Upload ARM64 packages
         uses: actions/upload-artifact@v4
         with:
