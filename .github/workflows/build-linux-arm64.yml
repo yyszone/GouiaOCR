@@ -175,21 +175,33 @@ jobs:
 
           echo "===== 确认包内关键文件 ====="
 
-          # 必须包含 ARM64 worker
-          if ! grep -q "gouiaocr-ncnn-worker" /tmp/arm64-tar-list.txt; then
-            echo "包内没有找到 gouiaocr-ncnn-worker"
-            exit 1
-          fi
-
           # 必须包含 Go 主程序
-          if ! grep -q "gouiaocr" /tmp/arm64-tar-list.txt; then
-            echo "包内没有找到 gouiaocr 主程序"
+          if ! grep -qE '(^|/)linux-arm64/gouiaocr$' /tmp/arm64-tar-list.txt; then
+            echo "包内没有找到 linux-arm64/gouiaocr"
             exit 1
           fi
 
-          # 必须包含模型目录
-          if ! grep -q "models/ppocrv6-tiny" /tmp/arm64-tar-list.txt; then
-            echo "包内没有找到 models/ppocrv6-tiny"
+          # 必须包含 ARM64 worker
+          if ! grep -qE '(^|/)linux-arm64/bin/gouiaocr-ncnn-worker$' /tmp/arm64-tar-list.txt; then
+            echo "包内没有找到 linux-arm64/bin/gouiaocr-ncnn-worker"
+            exit 1
+          fi
+
+          # 必须包含模型压缩包
+          if ! grep -qE '(^|/)linux-arm64/bin/gouiaocr-models\.tar\.gz$' /tmp/arm64-tar-list.txt; then
+            echo "包内没有找到 linux-arm64/bin/gouiaocr-models.tar.gz"
+            exit 1
+          fi
+
+          # 必须包含运行时库目录
+          if ! grep -qE '(^|/)linux-arm64/bin/lib/' /tmp/arm64-tar-list.txt; then
+            echo "包内没有找到 linux-arm64/bin/lib/"
+            exit 1
+          fi
+
+          # 必须包含启动脚本
+          if ! grep -qE '(^|/)linux-arm64/run\.sh$' /tmp/arm64-tar-list.txt; then
+            echo "包内没有找到 linux-arm64/run.sh"
             exit 1
           fi
 
