@@ -55,8 +55,6 @@ jobs:
 
               export DEBIAN_FRONTEND=noninteractive
 
-              echo "===== 安装 ARM64 编译依赖 ====="
-
               apt-get update
 
               apt-get install -y --no-install-recommends \
@@ -85,8 +83,6 @@ jobs:
 
               mkdir -p "$RUNTIME"
 
-              echo "===== 检查 ARM64 动态库 ====="
-
               export LD_LIBRARY_PATH="/workspace/bin/lib:/workspace/native/deps/install/lib"
 
               ldd "$WORKER" | tee /workspace/dist/arm64-ldd.txt
@@ -96,8 +92,6 @@ jobs:
                 exit 1
               fi
 
-              echo "===== 收集运行时动态库 ====="
-
               ldd "$WORKER" |
                 awk '\''/=> \// {print $3} /^\// {print $1}'\'' |
                 sort -u |
@@ -106,7 +100,6 @@ jobs:
 
                   name="$(basename "$lib")"
 
-                  # glibc 和动态加载器使用目标设备自己的版本
                   case "$name" in
                     libc.so.*|libm.so.*|libpthread.so.*|libdl.so.*|librt.so.*|libresolv.so.*|libutil.so.*|libanl.so.*|ld-linux*.so.*)
                       continue
@@ -115,8 +108,6 @@ jobs:
 
                   cp -Lf "$lib" "$RUNTIME/$name"
                 done
-
-              echo "===== 验证 Worker 和模型 ====="
 
               printf "{\"cmd\":\"quit\"}\n" |
                 (cd /workspace/models/ppocrv6-tiny &&
@@ -127,8 +118,6 @@ jobs:
 
               file "$WORKER"
               readelf -h "$WORKER" | grep Machine
-
-              echo "===== ARM64 Worker 验证成功 ====="
             '
 
       - name: Fix workspace ownership after Docker build
@@ -147,14 +136,11 @@ jobs:
           mkdir -p bin/linux-arm64
           cp -f "$WORKER" bin/linux-arm64/gouiaocr-ncnn-worker
           chmod +x bin/linux-arm64/gouiaocr-ncnn-worker
-
-          # 同时保留 bin/gouiaocr-ncnn-worker，兼容按 bin/ 查找的逻辑
           chmod +x "$WORKER"
 
           echo "===== 检查 ARM64 worker 架构 ====="
           file "$WORKER"
           file bin/linux-arm64/gouiaocr-ncnn-worker
-
           readelf -h "$WORKER" | grep -E "Class|Machine"
 
       - name: Package ARM64 release
@@ -165,47 +151,88 @@ jobs:
             NATIVE_WORKER="$PWD/bin/linux-arm64/gouiaocr-ncnn-worker" \
             NATIVE_RUNTIME_DIR="$PWD/dist/runtime-linux-arm64"
 
+      - name: Ensure worker in both lookup paths and repack
+        run: |
+          set -euo pipefail
+
           cd dist/packages
+
+          TMP="$(mktemp -d)"
+          tar -xzf gouiaocr-linux-arm64.tar.gz -C "$TMP"
+
+          TOP="$(find "$TMP" -maxdepth 1 -mindepth 1 -type d | head -n 1)"
+          echo "TOP=$TOP"
+
+          WORKER_ROOT="$TOP/bin/gouiaocr-ncnn-worker"
+
+          if [ ! -f "$WORKER_ROOT" ]; then
+            echo "包里没有 bin/gouiaocr-ncnn-worker"
+            echo "当前包内容："
+            find "$TMP" -maxdepth 4 -type f
+            exit 1
+          fi
+
+          echo "===== 补上 bin/linux-arm64/gouiaocr-ncnn-worker ====="
+
+          mkdir -p "$TOP/bin/linux-arm64"
+          cp -f "$WORKER_ROOT" "$TOP/bin/linux-arm64/gouiaocr-ncnn-worker"
+
+          echo "===== 修复可执行权限 ====="
+
+          chmod +x "$WORKER_ROOT"
+          chmod +x "$TOP/bin/linux-arm64/gouiaocr-ncnn-worker"
+
+          if [ -f "$TOP/gouiaocr" ]; then
+            chmod +x "$TOP/gouiaocr"
+          fi
+
+          if [ -f "$TOP/run.sh" ]; then
+            chmod +x "$TOP/run.sh"
+          fi
+
+          echo "===== 重新打包 ====="
+
+          rm -f gouiaocr-linux-arm64.tar.gz
+
+          tar -czf gouiaocr-linux-arm64.tar.gz -C "$TMP" "$(basename "$TOP")"
+
+          rm -rf "$TMP"
 
           sha256sum gouiaocr-linux-arm64.tar.gz \
             > gouiaocr-linux-arm64.tar.gz.sha256
 
-          echo "===== 检查包内容 ====="
+      - name: Verify final package
+        run: |
+          set -euo pipefail
+
+          cd dist/packages
+
           tar -tzf gouiaocr-linux-arm64.tar.gz | tee /tmp/arm64-tar-list.txt
 
-          echo "===== 确认包内关键文件 ====="
+          LIST=/tmp/arm64-tar-list.txt
 
-          # 必须包含 Go 主程序
-          if ! grep -qE '(^|/)linux-arm64/gouiaocr$' /tmp/arm64-tar-list.txt; then
-            echo "包内没有找到 linux-arm64/gouiaocr"
-            exit 1
-          fi
+          TOP="$(head -n 1 "$LIST" | cut -d/ -f1)"
+          echo "TOP=$TOP"
 
-          # 必须包含 ARM64 worker
-          if ! grep -qE '(^|/)linux-arm64/bin/gouiaocr-ncnn-worker$' /tmp/arm64-tar-list.txt; then
-            echo "包内没有找到 linux-arm64/bin/gouiaocr-ncnn-worker"
-            exit 1
-          fi
+          check() {
+            local pattern="$1"
+            local desc="$2"
+            if ! grep -qE "$pattern" "$LIST"; then
+              echo "缺少: $desc"
+              echo "pattern: $pattern"
+              exit 1
+            fi
+            echo "存在: $desc"
+          }
 
-          # 必须包含模型压缩包
-          if ! grep -qE '(^|/)linux-arm64/bin/gouiaocr-models\.tar\.gz$' /tmp/arm64-tar-list.txt; then
-            echo "包内没有找到 linux-arm64/bin/gouiaocr-models.tar.gz"
-            exit 1
-          fi
+          check "^${TOP}/gouiaocr$" "Go 主程序"
+          check "^${TOP}/run\.sh$" "启动脚本"
+          check "^${TOP}/bin/gouiaocr-ncnn-worker$" "worker (bin 根)"
+          check "^${TOP}/bin/linux-arm64/gouiaocr-ncnn-worker$" "worker (bin/linux-arm64)"
+          check "^${TOP}/bin/gouiaocr-models\.tar\.gz$" "模型包"
+          check "^${TOP}/bin/lib/" "运行时库目录"
 
-          # 必须包含运行时库目录
-          if ! grep -qE '(^|/)linux-arm64/bin/lib/' /tmp/arm64-tar-list.txt; then
-            echo "包内没有找到 linux-arm64/bin/lib/"
-            exit 1
-          fi
-
-          # 必须包含启动脚本
-          if ! grep -qE '(^|/)linux-arm64/run\.sh$' /tmp/arm64-tar-list.txt; then
-            echo "包内没有找到 linux-arm64/run.sh"
-            exit 1
-          fi
-
-          echo "===== 包内容检查通过 ====="
+          echo "===== 全部校验通过 ====="
 
       - name: Upload ARM64 package
         uses: actions/upload-artifact@v4
