@@ -455,3 +455,191 @@ make bench-single IMAGE=bench/images/gt_9908.jpg TRUTH=bench/ground-truth/gt_990
 ```
 
 任何性能结果只对记录的硬件、系统、图片集和参数有效；请在最终目标机顶盒上重新跑基准。
+
+## Gouia 组件运行包发布（B2 / R2）
+
+GouiaOCR 支持将各平台运行时压缩包直接发布到 Gouia 使用的对象存储。
+
+上传使用 Gouia 项目中的 `component-upload` 工具，与 Gouia 主程序共用对象存储配置和组件 Manifest 协议。
+
+### 1. 运行包与平台对应关系
+
+| Gouia 平台标识 | 运行包文件 | 说明 |
+|---|---|---|
+| `linux-amd64` | `gouiaocr-linux-amd64.tar.gz` | Linux x86-64 |
+| `linux-arm` | `gouiaocr-linux-arm32.tar.gz` | Linux ARMv7 32 位 |
+| `linux-arm64` | `gouiaocr-runtime-linux-arm64.tar.gz` | Linux ARM64 |
+
+**注意：**
+
+- `linux-arm32` 是压缩包文件名中的架构描述。
+- Gouia 使用 Go 的 `runtime.GOARCH` 识别 ARM32，实际平台标识为 `linux-arm`。
+- 上传 ARM32 时必须使用 `--platform linux-arm`，否则 Gouia 的自动更新程序无法按当前平台找到对应 Manifest。
+- ARM64 的运行包文件名虽然带有 `runtime-`，平台标识仍然是 `linux-arm64`。
+
+### 2. 对象存储配置
+
+默认复用 Gouia 项目的配置文件：
+
+```text
+~/gouia/.env.storage
+```
+
+Makefile 按以下顺序查找：
+
+1. 手动指定的 `ENV_FILE`
+2. `$(GOUIA_DIR)/.env.storage`
+3. 当前 GouiaOCR 项目目录下的 `.env.storage`
+
+默认 Gouia 路径：
+
+```makefile
+GOUIA_DIR ?= $(HOME)/gouia
+```
+
+如果 Gouia 项目迁移到其他目录，可以执行：
+
+```bash
+make upload-runtime GOUIA_DIR=/opt/gouia
+```
+
+### 3. 编译上传工具
+
+首次使用前，确保 Gouia 项目已经编译组件上传器：
+
+```bash
+cd ~/gouia
+make
+```
+
+检查：
+
+```bash
+ls -lh ~/gouia/bin/component-upload
+```
+
+也可以在 GouiaOCR 项目中执行：
+
+```bash
+make uploader
+```
+
+### 4. 上传 AMD64 运行包
+
+WSL 默认使用 AMD64：
+
+```bash
+cd ~/GouiaOCR
+make upload-runtime
+```
+
+等价于：
+
+```bash
+make upload-runtime OCR_PLATFORM=linux-amd64
+```
+
+上传文件：
+
+```text
+dist/packages/gouiaocr-linux-amd64.tar.gz
+```
+
+### 5. 上传 ARM32 / ARM64 运行包
+
+上传 ARM32：
+
+```bash
+make upload-runtime OCR_PLATFORM=linux-arm
+```
+
+实际读取：
+
+```text
+dist/packages/gouiaocr-linux-arm32.tar.gz
+```
+
+上传 ARM64：
+
+```bash
+make upload-runtime OCR_PLATFORM=linux-arm64
+```
+
+实际读取：
+
+```text
+dist/packages/gouiaocr-runtime-linux-arm64.tar.gz
+```
+
+上传命令只读取已经生成的运行包，不会在 WSL 上重新构建 ARM32 或 ARM64 原生 Worker。
+
+### 6. 上传所有已有平台包
+
+```bash
+make upload-runtime-all
+```
+
+该目标会依次检查 AMD64、ARM32、ARM64 运行包：
+
+- 文件存在：检查 SHA256，必要时上传。
+- 文件不存在：提示并跳过。
+- 已有本地上传记录且 SHA256 未变化：跳过。
+- SHA256 变化：重新上传并更新 Manifest。
+
+### 7. 强制重新上传
+
+正常情况下不需要强制上传。
+
+如果需要重新发布同一份文件：
+
+```bash
+make upload-runtime OCR_PLATFORM=linux-amd64 OCR_FORCE_UPLOAD=1
+```
+
+ARM32：
+
+```bash
+make upload-runtime OCR_PLATFORM=linux-arm OCR_FORCE_UPLOAD=1
+```
+
+### 8. 上传记录
+
+上传成功后，本地生成：
+
+```text
+.upload-state/
+├── gouiaocr-linux-amd64.sha256
+├── gouiaocr-linux-arm.sha256
+└── gouiaocr-linux-arm64.sha256
+```
+
+该目录已加入 `.gitignore`，不会提交到 Git。
+
+**去重说明：** 当前 SHA256 去重记录保存在本地。如果删除 `.upload-state/` 或换一台电脑，仍可能重新上传相同文件。它不是跨设备的远端去重机制。
+
+### 9. 远端目录结构
+
+组件上传器统一发布到：
+
+```text
+备份/components/gouiaocr/
+├── linux-amd64/
+│   ├── gouiaocr-linux-amd64.tar.gz
+│   └── manifest.json
+├── linux-arm/
+│   ├── gouiaocr-linux-arm32.tar.gz
+│   └── manifest.json
+└── linux-arm64/
+    ├── gouiaocr-runtime-linux-arm64.tar.gz
+    └── manifest.json
+```
+
+Manifest 保存版本、平台、文件大小和 SHA256 等信息。
+
+Gouia 更新程序根据当前设备平台读取对应 Manifest，下载压缩包，校验 SHA256，然后解压到 Gouia 根目录。
+
+### 10. 更新生效
+
+OCR 运行包更新后，Worker 文件和动态库会被替换。
+
+如果 Gouia 已经启动了常驻 OCR Worker，需要重启 Gouia 服务，让新 Worker 进程生效。

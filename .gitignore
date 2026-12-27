@@ -66,3 +66,4 @@ htmlcov/
 Thumbs.db
 .idea/
 .vscode/
+.upload-state/
