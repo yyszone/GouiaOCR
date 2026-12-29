@@ -7,34 +7,48 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: gouiaocr-runtime-linux-arm64
+  cancel-in-progress: false
+
 jobs:
   build-arm64:
     name: Build ARM64 Runtime
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 90
+    timeout-minutes: 120
 
     env:
       GOUIAOCR_MODEL_NAME: ppocrv6-tiny
       GOUIAOCR_JOBS: "2"
+      MODEL: ppocrv6-tiny
 
     steps:
-      # 1. 获取代码
+      # 1. 获取源码
       - name: Checkout
         uses: actions/checkout@v4
 
-      # 2. 确认 ARM64 环境
-      - name: Check ARM64
+      # 2. 检查 ARM64 构建环境
+      - name: Check ARM64 environment
         shell: bash
         run: |
           set -euo pipefail
 
-          echo "========== ARM64 环境 =========="
+          echo "========== ARM64 构建环境 =========="
+
           uname -a
           uname -m
           dpkg --print-architecture
 
           [[ "$(uname -m)" == "aarch64" ]]
           [[ "$(dpkg --print-architecture)" == "arm64" ]]
+
+          echo
+          echo "========== 工具链 =========="
+
+          gcc --version || true
+          g++ --version || true
+          cmake --version || true
+          go version || true
 
       # 3. 安装编译依赖
       - name: Install dependencies
@@ -50,72 +64,75 @@ jobs:
             ninja-build \
             git \
             curl \
+            wget \
             ca-certificates \
             pkg-config \
             python3 \
             perl \
             file \
             binutils \
+            coreutils \
+            findutils \
+            tar \
+            gzip \
             libopencv-dev \
             libomp-dev
 
-      # 4. 下载模型并打包
-      - name: Prepare OCR models
+      # 4. 检查构建工具和源码
+      - name: Check build sources
         shell: bash
         run: |
           set -euo pipefail
 
           ROOT="$GITHUB_WORKSPACE"
 
-          echo "========== 下载模型 =========="
+          for f in \
+            Makefile \
+            scripts/build_native.sh \
+            scripts/download_models.sh \
+            scripts/check_model.sh \
+            scripts/package_model.sh \
+            scripts/package_runtime_assets.sh \
+            native/worker.cpp
+          do
+            if [[ ! -f "$ROOT/$f" ]]; then
+              echo "缺少构建文件：$f"
+              exit 1
+            fi
+          done
 
-          GOUIAOCR_MODEL_NAME="$GOUIAOCR_MODEL_NAME" \
-            bash scripts/download_models.sh
+          echo "========== 当前版本 =========="
+          cat VERSION 2>/dev/null || true
 
-          echo "========== 检查模型 =========="
-
-          bash scripts/check_model.sh \
-            "models/ppocrv6-tiny/config.json"
-
-          mkdir -p "$ROOT/bin"
-
-          echo "========== 打包模型 =========="
-
-          bash scripts/package_model.sh \
-            "$ROOT/models/ppocrv6-tiny" \
-            "$ROOT/bin/gouiaocr-models.tar.gz"
-
-          test -s "$ROOT/bin/gouiaocr-models.tar.gz"
-          gzip -t "$ROOT/bin/gouiaocr-models.tar.gz"
-
-      # 5. 原生编译 ARM64 Worker
-      - name: Build ARM64 Worker
+      # 5. 原生编译 ARM64 Worker 和运行库
+      - name: Build ARM64 native worker
         shell: bash
         run: |
           set -euo pipefail
 
           ROOT="$GITHUB_WORKSPACE"
 
-          test -f scripts/build_native.sh
-          test -f native/worker.cpp
+          echo "========== 清理历史构建 =========="
 
-          # 清理旧文件，避免误用历史构建产物。
           rm -f "$ROOT/bin/gouiaocr-ncnn-worker"
           rm -rf "$ROOT/bin/lib"
 
+          mkdir -p "$ROOT/bin"
+
           echo "========== 编译 ARM64 Worker =========="
 
-          GOUIAOCR_JOBS="$GOUIAOCR_JOBS" \
-            bash scripts/build_native.sh
+          make native JOBS=2
 
           WORKER="$ROOT/bin/gouiaocr-ncnn-worker"
+          LIB="$ROOT/bin/lib"
 
           test -s "$WORKER"
-          test -d "$ROOT/bin/lib"
+          test -d "$LIB"
 
           chmod 0755 "$WORKER"
 
-          echo "========== 检查 ELF 架构 =========="
+          echo
+          echo "========== Worker ELF =========="
 
           file "$WORKER"
 
@@ -129,90 +146,67 @@ jobs:
           grep -Fq '/lib/ld-linux-aarch64.so.1' \
             "$RUNNER_TEMP/worker-program.txt"
 
-      # 6. 收集 Worker 实际依赖的动态库
-      - name: Collect ARM64 libraries
+          echo
+          echo "========== Worker 运行库 =========="
+
+          find "$LIB" -maxdepth 1 -type f \
+            \( -name '*.so' -o -name '*.so.*' \) \
+            -printf '%f\n' | sort
+
+          test -n "$(find "$LIB" -maxdepth 1 -type f \
+            \( -name '*.so' -o -name '*.so.*' \) -print -quit)"
+
+      # 6. 检查 ARM64 动态依赖
+      - name: Verify ARM64 native dependencies
         shell: bash
         run: |
           set -euo pipefail
 
           ROOT="$GITHUB_WORKSPACE"
+
           WORKER="$ROOT/bin/gouiaocr-ncnn-worker"
-          SOURCE_LIB="$ROOT/bin/lib"
-          RUNTIME_LIB="$RUNNER_TEMP/gouiaocr-arm64-lib"
+          LIB="$ROOT/bin/lib"
 
-          rm -rf "$RUNTIME_LIB"
-          mkdir -p "$RUNTIME_LIB"
+          echo "========== Worker 动态依赖 =========="
 
-          echo "========== 分析动态依赖 =========="
+          DEPS="$(
+            LD_LIBRARY_PATH="$LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+              ldd "$WORKER" 2>&1
+          )"
 
-          DEPS="$(LD_LIBRARY_PATH="$SOURCE_LIB" ldd "$WORKER" 2>&1)"
           printf '%s\n' "$DEPS"
 
           if grep -Fq 'not found' <<< "$DEPS"; then
-            echo "错误：Worker 有未解析的依赖"
+            echo "错误：Worker 存在未解析的动态依赖"
             exit 1
           fi
 
-          mapfile -t DEP_PATHS < <(
-            awk '
-              $2 == "=>" && $3 ~ /^\// { print $3; next }
-              $1 ~ /^\// { print $1 }
-            ' <<< "$DEPS" | sort -u
+          echo
+          echo "========== 检查运行库 ELF 架构 =========="
+
+          while IFS= read -r -d '' f; do
+            if ! readelf -h "$f" >/dev/null 2>&1; then
+              continue
+            fi
+
+            MACHINE="$(
+              readelf -h "$f" |
+                awk -F: '/Machine:/{gsub(/^[ \t]+/, "", $2); print $2}'
+            )"
+
+            if [[ "$MACHINE" != *AArch64* ]]; then
+              echo "错误：发现非 ARM64 运行库"
+              echo "$f"
+              echo "$MACHINE"
+              exit 1
+            fi
+          done < <(
+            find "$LIB" -maxdepth 1 -type f -print0
           )
 
-          ((${#DEP_PATHS[@]} > 0)) || {
-            echo "错误：没有找到动态依赖"
-            exit 1
-          }
+          echo "所有 ELF 运行库均为 ARM64。"
 
-          echo "========== 复制运行库 =========="
-
-          for DEP in "${DEP_PATHS[@]}"; do
-            [[ -f "$DEP" ]] || {
-              echo "依赖不存在：$DEP"
-              exit 1
-            }
-
-            NAME="$(basename "$DEP")"
-
-            # 不打包 glibc 和系统 ELF Loader。
-            case "$NAME" in
-              ld-linux-aarch64.so.1|\
-              libc.so.6|\
-              libm.so.6|\
-              libpthread.so.0|\
-              libdl.so.2|\
-              librt.so.1|\
-              libresolv.so.2|\
-              libutil.so.1|\
-              libanl.so.1|\
-              libthread_db.so.1|\
-              libBrokenLocale.so.1)
-                echo "系统库，使用目标系统版本：$NAME"
-                continue
-                ;;
-            esac
-
-            cp -L -- "$DEP" "$RUNTIME_LIB/$NAME"
-            echo "已收集：$NAME"
-          done
-
-          echo "========== 检查运行库 =========="
-
-          find "$RUNTIME_LIB" -maxdepth 1 -type f -printf '%f\n' | sort
-
-          CHECK_DEPS="$(
-            LD_LIBRARY_PATH="$RUNTIME_LIB" ldd "$WORKER" 2>&1
-          )"
-
-          printf '%s\n' "$CHECK_DEPS"
-
-          if grep -Fq 'not found' <<< "$CHECK_DEPS"; then
-            echo "错误：精简运行库后仍有依赖缺失"
-            exit 1
-          fi
-
-      # 7. 生成单文件运行时压缩包
+      # 7. 通过当前 Makefile 下载模型并打包 Runtime
       - name: Package ARM64 runtime
         shell: bash
         run: |
@@ -220,19 +214,33 @@ jobs:
 
           ROOT="$GITHUB_WORKSPACE"
 
+          echo "========== 构建 ARM64 Runtime =========="
+
           make runtime-linux-arm64 \
+            MODEL=ppocrv6-tiny \
             NATIVE_WORKER="$ROOT/bin/gouiaocr-ncnn-worker" \
-            NATIVE_RUNTIME_DIR="$RUNNER_TEMP/gouiaocr-arm64-lib"
+            NATIVE_RUNTIME_DIR="$ROOT/bin/lib"
 
           ARCHIVE="$ROOT/dist/runtime-packages/gouiaocr-runtime-linux-arm64.tar.gz"
 
           test -s "$ARCHIVE"
           gzip -t "$ARCHIVE"
 
-          echo "========== 检查压缩包 =========="
+          echo
+          echo "========== 生成 SHA256 =========="
 
-          # 不使用 tar | head，避免 pipefail 导致 SIGPIPE 假失败。
-          tar -tzf "$ARCHIVE" > "$RUNNER_TEMP/archive-list.txt"
+          cd "$ROOT/dist/runtime-packages"
+
+          sha256sum gouiaocr-runtime-linux-arm64.tar.gz \
+            > gouiaocr-runtime-linux-arm64.tar.gz.sha256
+
+          sha256sum -c gouiaocr-runtime-linux-arm64.tar.gz.sha256
+
+          echo
+          echo "========== 压缩包结构 =========="
+
+          tar -tzf "$ARCHIVE" \
+            > "$RUNNER_TEMP/archive-list.txt"
 
           cat "$RUNNER_TEMP/archive-list.txt"
 
@@ -242,64 +250,160 @@ jobs:
           grep -Eq '(^|/)bin/gouiaocr-models.tar.gz$' \
             "$RUNNER_TEMP/archive-list.txt"
 
+          grep -Eq '(^|/)bin/lib/' \
+            "$RUNNER_TEMP/archive-list.txt"
+
           grep -Eq '(^|/)README-OCR-RUNTIME.txt$' \
             "$RUNNER_TEMP/archive-list.txt"
 
-      # 8. 解压并验证最终产物
-      - name: Verify final archive
+      # 8. 验证最终压缩包
+      - name: Verify final ARM64 archive
         shell: bash
         run: |
           set -euo pipefail
 
           ROOT="$GITHUB_WORKSPACE"
+
           ARCHIVE="$ROOT/dist/runtime-packages/gouiaocr-runtime-linux-arm64.tar.gz"
+          CHECKSUM="$ARCHIVE.sha256"
+
           EXTRACT="$RUNNER_TEMP/final-arm64"
 
           rm -rf "$EXTRACT"
           mkdir -p "$EXTRACT"
 
+          echo "========== SHA256 校验 =========="
+
+          cd "$(dirname "$ARCHIVE")"
+
+          sha256sum -c "$(basename "$CHECKSUM")"
+
+          echo
+          echo "========== 解压最终包 =========="
+
           tar -xzf "$ARCHIVE" -C "$EXTRACT"
 
           WORKER="$EXTRACT/bin/gouiaocr-ncnn-worker"
-          MODEL="$EXTRACT/bin/gouiaocr-models.tar.gz"
+          MODEL_ARCHIVE="$EXTRACT/bin/gouiaocr-models.tar.gz"
           LIB="$EXTRACT/bin/lib"
+          MODEL_DIR="$RUNNER_TEMP/final-arm64-model"
 
           test -s "$WORKER"
-          test -s "$MODEL"
+          test -s "$MODEL_ARCHIVE"
           test -d "$LIB"
           test -s "$EXTRACT/README-OCR-RUNTIME.txt"
 
           chmod 0755 "$WORKER"
 
+          echo
+          echo "========== 最终 Worker 架构 =========="
+
           file "$WORKER"
 
-          readelf -h "$WORKER" | grep -Eq 'Machine:.*AArch64'
+          readelf -h "$WORKER" | grep 'Machine:'
+          readelf -l "$WORKER" | grep interpreter
 
-          gzip -t "$MODEL"
+          readelf -h "$WORKER" |
+            grep -Eq 'Machine:.*AArch64'
+
+          echo
+          echo "========== 最终运行库依赖 =========="
 
           FINAL_DEPS="$(
-            LD_LIBRARY_PATH="$LIB" ldd "$WORKER" 2>&1
+            LD_LIBRARY_PATH="$LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+              ldd "$WORKER" 2>&1
           )"
 
           printf '%s\n' "$FINAL_DEPS"
 
           if grep -Fq 'not found' <<< "$FINAL_DEPS"; then
-            echo "最终压缩包存在缺失依赖"
+            echo "错误：最终压缩包存在缺失依赖"
             exit 1
           fi
 
-          echo "========== ARM64 最终验证成功 =========="
+          echo
+          echo "========== 最终模型包检查 =========="
 
-          ls -lh "$ARCHIVE"
+          gzip -t "$MODEL_ARCHIVE"
+
+          rm -rf "$MODEL_DIR"
+          mkdir -p "$MODEL_DIR"
+
+          tar -xzf "$MODEL_ARCHIVE" -C "$MODEL_DIR"
+
+          for f in \
+            config.json \
+            det.bin \
+            det.param \
+            rec.bin \
+            rec.param \
+            dict.txt \
+            manifest.sha256
+          do
+            test -s "$MODEL_DIR/$f" || {
+              echo "模型文件缺失：$f"
+              exit 1
+            }
+          done
+
+          echo "模型文件检查通过。"
+
+          echo
+          echo "========== 模型 SHA256 检查 =========="
+
+          (
+            cd "$MODEL_DIR"
+            sha256sum -c manifest.sha256
+          )
+
+          echo
+          echo "========== ncnn Worker 初始化测试 =========="
+
+          set +e
+
+          (
+            cd "$MODEL_DIR"
+
+            LD_LIBRARY_PATH="$LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+              timeout 30s "$WORKER" "$MODEL_DIR/config.json" </dev/null
+          ) > "$RUNNER_TEMP/worker-smoke.log" 2>&1
+
+          SMOKE_STATUS=$?
+
+          set -e
+
+          cat "$RUNNER_TEMP/worker-smoke.log"
+
+          if [[ "$SMOKE_STATUS" -eq 124 ]]; then
+            echo "错误：Worker 初始化超时"
+            exit 1
+          fi
+
+          if [[ "$SMOKE_STATUS" -ne 0 ]]; then
+            echo "错误：Worker 初始化失败，退出码 $SMOKE_STATUS"
+            exit 1
+          fi
+
+          if ! grep -Eq '"ready"[[:space:]]*:[[:space:]]*true' \
+            "$RUNNER_TEMP/worker-smoke.log"; then
+            echo "错误：没有检测到 Worker READY"
+            exit 1
+          fi
+
+          echo
+          echo "========== ARM64 Runtime 最终验证成功 =========="
+
+          ls -lh "$ARCHIVE" "$CHECKSUM"
           du -sh "$EXTRACT"
 
-      # 9. 上传最终文件
+      # 9. 上传 ARM64 Runtime 和校验文件
       - name: Upload ARM64 runtime
         uses: actions/upload-artifact@v4
         with:
           name: gouiaocr-runtime-linux-arm64
-          path: dist/runtime-packages/gouiaocr-runtime-linux-arm64.tar.gz
+          path: |
+            dist/runtime-packages/gouiaocr-runtime-linux-arm64.tar.gz
+            dist/runtime-packages/gouiaocr-runtime-linux-arm64.tar.gz.sha256
           if-no-files-found: error
           compression-level: 0
           retention-days: 30
-
