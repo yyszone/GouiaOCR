@@ -102,30 +102,64 @@ for name in ('db_net.cpp', 'crnn_net.cpp', 'angle_net.cpp'):
 # Release the full-size padded image once it has been copied into an ncnn tensor.
 path = src / 'db_net.cpp'
 s = path.read_text(encoding='utf-8')
-if 'GOUIAOCR_RELEASE_PAD_IMAGE' not in s:
-    needle = '''    ncnn::Mat blob = ncnn::Mat::from_pixels_resize(
-        pad_image.data, ncnn::Mat::PIXEL_BGR, img_cols, img_rows, rsz_cols, rsz_rows);
-    blob.substract_mean_normalize(mean_values_, norm_values_);'''
-    repl = '''    ncnn::Mat blob = ncnn::Mat::from_pixels_resize(
-        pad_image.data, ncnn::Mat::PIXEL_BGR, img_cols, img_rows, rsz_cols, rsz_rows);
-    // GOUIAOCR_RELEASE_PAD_IMAGE: pixels are copied into ncnn::Mat now.
-    pad_image.release();
-    blob.substract_mean_normalize(mean_values_, norm_values_);'''
-    if needle not in s:
-        raise SystemExit('[GouiaOCR] Cannot find DBNet preprocessing anchor')
-    s = s.replace(needle, repl, 1)
-    needle2 = '''    ncnn::Extractor ex = net_->create_extractor();
-    ex.input("input", blob);
-    ncnn::Mat out;'''
-    repl2 = '''    ncnn::Extractor ex = net_->create_extractor();
-    ex.input("input", blob);
-    blob.release(); // extractor retains its own Mat reference
-    ncnn::Mat out;'''
-    if needle2 not in s:
-        raise SystemExit('[GouiaOCR] Cannot find DBNet extractor anchor')
-    s = s.replace(needle2, repl2, 1)
-    path.write_text(s, encoding='utf-8')
-    print('[GouiaOCR] Added early release of DBNet image/tensor references')
+
+import re
+
+# Locate DBNet preprocessing.
+resize = re.search(
+    r'ncnn::Mat\s+blob\s*=\s*ncnn::Mat::from_pixels_resize\s*\([\s\S]*?\);',
+    s
+)
+if not resize:
+    raise SystemExit('[GouiaOCR] Cannot find DBNet from_pixels_resize')
+
+normalize = re.search(
+    r'blob\.substract_mean_normalize\s*\(\s*mean_values_\s*,\s*norm_values_\s*\)\s*;',
+    s[resize.end():]
+)
+if not normalize:
+    raise SystemExit('[GouiaOCR] Cannot find DBNet normalization')
+
+norm_pos = resize.end() + normalize.start()
+region = s[resize.end():norm_pos]
+
+if 'pad_image.release()' not in region:
+    s = s[:norm_pos] + (
+        '\n    pad_image.release(); // GOUIAOCR_RELEASE_PAD_IMAGE\n'
+    ) + s[norm_pos:]
+elif 'GOUIAOCR_RELEASE_PAD_IMAGE' not in s:
+    s = s[:norm_pos] + (
+        '    // GOUIAOCR_RELEASE_PAD_IMAGE: existing release verified.\n'
+    ) + s[norm_pos:]
+
+# Locate Extractor input.
+extractor = re.search(
+    r'ncnn::Extractor\s+ex\s*=\s*net_->create_extractor\s*\(\s*\)\s*;\s*'
+    r'ex\.input\s*\(\s*"input"\s*,\s*blob\s*\)\s*;',
+    s
+)
+if not extractor:
+    raise SystemExit('[GouiaOCR] Cannot find DBNet extractor input')
+
+out = re.search(r'ncnn::Mat\s+out\s*;', s[extractor.end():])
+if not out:
+    raise SystemExit('[GouiaOCR] Cannot find DBNet output tensor')
+
+between = s[extractor.end():extractor.end() + out.start()]
+
+if 'blob.release()' not in between:
+    pos = extractor.end()
+    s = s[:pos] + (
+        '\n    blob.release(); // GOUIAOCR_RELEASE_BLOB\n'
+    ) + s[pos:]
+elif 'GOUIAOCR_RELEASE_BLOB' not in s:
+    pos = extractor.end()
+    s = s[:pos] + (
+        '\n    // GOUIAOCR_RELEASE_BLOB: existing release verified.\n'
+    ) + s[pos:]
+
+path.write_text(s, encoding='utf-8')
+print('[GouiaOCR] DBNet early-release operations verified')
 
 # Same early input tensor release in recognizer.
 path = src / 'crnn_net.cpp'
