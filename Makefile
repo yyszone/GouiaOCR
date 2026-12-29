@@ -61,17 +61,15 @@ OCR_FORCE_UPLOAD ?= 0
 # linux-arm32 对应 Gouia 平台标识 linux-arm
 # 因为 runtime.GOARCH == arm
 #
-# ARM32 保留现有完整包结构：
-# linux-arm32/bin/...
-#
-# AMD64 / ARM64 使用 runtime-packages 下的运行时包：
-# bin/...
+# 三个平台统一使用 runtime-packages 下的运行时包：
+# gouiaocr-runtime-linux-<arch>.tar.gz
+# 包内统一为 bin/worker、bin/lib、bin/models。
 # ============================================================
 
 RUNTIME_PACKAGE_DIR := $(ROOT)/dist/runtime-packages
 
 OCR_PACKAGE_linux-amd64 := $(RUNTIME_PACKAGE_DIR)/gouiaocr-runtime-linux-amd64.tar.gz
-OCR_PACKAGE_linux-arm := $(RUNTIME_PACKAGE_DIR)/gouiaocr-linux-arm32.tar.gz
+OCR_PACKAGE_linux-arm := $(RUNTIME_PACKAGE_DIR)/gouiaocr-runtime-linux-arm32.tar.gz
 OCR_PACKAGE_linux-arm64 := $(RUNTIME_PACKAGE_DIR)/gouiaocr-runtime-linux-arm64.tar.gz
 
 # ============================================================
@@ -293,7 +291,19 @@ package-all: package-linux-amd64 package-linux-arm64 package-linux-arm32 package
 # ============================================================
 
 runtime-linux-amd64: models native model-bundle
-	GOUIAOCR_TARGET=linux-amd64 GOUIAOCR_NATIVE_WORKER=$(ROOT)/bin/gouiaocr-ncnn-worker GOUIAOCR_NATIVE_RUNTIME_DIR=$(ROOT)/bin/lib bash scripts/package_runtime_assets.sh
+	@set -eu; \
+	GOUIAOCR_TARGET=linux-amd64 \
+	GOUIAOCR_NATIVE_WORKER="$(ROOT)/bin/gouiaocr-ncnn-worker" \
+	GOUIAOCR_NATIVE_RUNTIME_DIR="$(ROOT)/bin/lib" \
+	bash scripts/package_runtime_assets.sh; \
+	PACKAGE="$(RUNTIME_PACKAGE_DIR)/gouiaocr-runtime-linux-amd64.tar.gz"; \
+	test -s "$$PACKAGE"; \
+	tar -tzf "$$PACKAGE" >/dev/null; \
+	cd "$(RUNTIME_PACKAGE_DIR)"; \
+	sha256sum gouiaocr-runtime-linux-amd64.tar.gz > gouiaocr-runtime-linux-amd64.tar.gz.sha256; \
+	sha256sum -c gouiaocr-runtime-linux-amd64.tar.gz.sha256; \
+	echo "[GouiaOCR] Runtime package ready: $$PACKAGE"; \
+	ls -lh gouiaocr-runtime-linux-amd64.tar.gz*
 
 runtime-linux-arm64: models model-bundle
 	@test -n "$(NATIVE_WORKER)" -a -n "$(NATIVE_RUNTIME_DIR)" || { echo 'ARM64 requires NATIVE_WORKER and NATIVE_RUNTIME_DIR for the ARM64 C++ worker/runtime.' >&2; exit 2; }
