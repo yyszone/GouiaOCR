@@ -530,12 +530,14 @@ WSL 默认使用 AMD64：
 
 ```bash
 cd ~/GouiaOCR
+make runtime-linux-amd64
 make upload-runtime
 ```
 
 等价于：
 
 ```bash
+make runtime-linux-amd64 
 make upload-runtime OCR_PLATFORM=linux-amd64
 ```
 

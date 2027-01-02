@@ -46,6 +46,14 @@ else
 endif
 
 VERSION ?= $(shell date +%Y%m%d-%H%M%S)
+# Runtime 版本：使用 Git 最后一次提交时间，跨架构保持一致
+OCR_RUNTIME_VERSION := $(shell \
+	ts=$$(git -C "$(ROOT)" log -1 --format=%ct 2>/dev/null); \
+	if [ -n "$$ts" ]; then \
+		date -u -d "@$$ts" '+%Y-%m-%d %H:%M:%S UTC'; \
+	else \
+		echo "unknown"; \
+	fi)
 UPLOAD_STATE_DIR := .upload-state
 
 # 默认上传平台

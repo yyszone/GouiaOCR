@@ -21,6 +21,9 @@ mkdir -p "$OUT_DIR"
 cp "$WORKER" "$OUT_DIR/gouiaocr-ncnn-worker"
 cp "$MODEL_BUNDLE" "$OUT_DIR/gouiaocr-models.tar.gz"
 chmod 0755 "$OUT_DIR/gouiaocr-ncnn-worker"
+# Runtime 版本：由 Makefile 传入同一 Git 提交的 UTC 时间
+RUNTIME_VERSION="${GOUIAOCR_RUNTIME_VERSION:-unknown}"
+printf '%s\n' "$RUNTIME_VERSION" > "$OUT_DIR/VERSION"
 
 if [[ "$TARGET" == linux-* ]]; then
   mkdir -p "$OUT_DIR/lib"

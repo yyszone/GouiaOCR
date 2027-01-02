@@ -67,3 +67,10 @@ Thumbs.db
 .idea/
 .vscode/
 .upload-state/
+# OCR benchmark generated results
+bench/compare-*/
+
+# Build outputs
+dist/
+native/upstream/build-gouia/
+native/ncnn/build-gouia/
