@@ -1,0 +1,364 @@
+--- a/src/db_net.cpp
++++ b/src/db_net.cpp
+@@ -27,6 +27,7 @@
+ #include <option.h>
+ 
+ #include <algorithm>
++#include <cmath>
+ #include <cstddef>
+ #include <cstdint>
+ #include <memory>
+@@ -34,43 +35,33 @@
+ #include <utility>
+ #include <vector>
+ 
+-namespace OCR
+-{
++namespace OCR {
+ 
+-DBNet::DBNet(const DetConfig &config)
+-{
++DBNet::DBNet(const DetConfig &config) {
+     Initialize(config);
+ }
+ 
+ DBNet::DBNet(DBNet &&other) noexcept
+-    : config_(std::exchange(other.config_, {}))
+-    , net_(std::move(other.net_))
+-{
+-
++    : config_(std::exchange(other.config_, {})), net_(std::move(other.net_)) {
+ }
+ 
+-DBNet & DBNet::operator = (DBNet &&other) noexcept
+-{
+-    if (this != &other)
+-    {
++DBNet &DBNet::operator=(DBNet &&other) noexcept {
++    if (this != &other) {
+         config_ = std::exchange(other.config_, {});
+         net_ = std::move(other.net_);
+     }
+     return *this;
+ }
+ 
+-bool DBNet::Initialize(const DetConfig &config)
+-{
++bool DBNet::Initialize(const DetConfig &config) {
+     config_ = config;
+ 
+-    // create net
+     net_ = std::make_unique<ncnn::Net>();
+     net_->opt.num_threads = config_.infer_threads;
+     // GOUIAOCR_MMAP_MODEL_WEIGHTS: let the OS page-cache reclaim cold model pages.
+     net_->opt.use_mapped_model_loading = true;
+ 
+     // GOUIAOCR_LOW_MEMORY_NCNN_OPTIONS
+-    // These kernels/layouts can trade extra scratch memory for throughput.
+     net_->opt.use_winograd_convolution = false;
+     net_->opt.use_sgemm_convolution = false;
+     net_->opt.use_packing_layout = false;
+@@ -82,8 +73,7 @@
+     net_->opt.use_fp16_arithmetic = config_.is_fp16;
+ 
+     if (net_->load_param((config_.model_path + ".param").c_str()) ||
+-        net_->load_model((config_.model_path + ".bin").c_str()))
+-    {
++        net_->load_model((config_.model_path + ".bin").c_str())) {
+         PLOGE << "Failed to load model " << config_.model_path;
+         net_.reset();
+         return false;
+@@ -92,103 +82,245 @@
+     return true;
+ }
+ 
+-std::vector<TextBox> DBNet::Det(const cv::Mat &image) const
+-{
+-    // padding
+-    const int padding = config_.padding;
++std::vector<TextBox> DBNet::Det(const cv::Mat &image) const {
++    if (image.empty() || !net_) {
++        return {};
++    }
++
++    // 1) Adapt input resolution. The detector needs enough pixels on the short
++    // side to retain small text. Upscale only undersized images; large images
++    // are still bounded by max_side_len. The source image is never modified.
++    const int source_rows = image.rows;
++    const int source_cols = image.cols;
++    const int source_short = std::min(source_rows, source_cols);
++    const int source_long = std::max(source_rows, source_cols);
++
++    const int configured_max = std::max(config_.max_side_len, target_stride_);
++    // Keep the longest network side stride-aligned and within the configured cap.
++    const int max_network_side = std::max(
++        target_stride_, (configured_max / target_stride_) * target_stride_);
++
++    float resize_scale = 1.0f;
++    if (source_short > 0 && source_short < min_input_short_side_) {
++        const float scale_for_short_side =
++            static_cast<float>(min_input_short_side_) / static_cast<float>(source_short);
++        const float scale_for_long_side =
++            static_cast<float>(max_network_side) / static_cast<float>(source_long);
++        resize_scale = std::min(scale_for_short_side, scale_for_long_side);
++    }
++
++    // Also downscale oversized images before adding detector padding.
++    const int padding = std::max(0, config_.padding);
++    const int max_content_side = std::max(target_stride_, max_network_side - 2 * padding);
++    const float padded_long = static_cast<float>(source_long) * resize_scale + 2.0f * padding;
++    if (padded_long > static_cast<float>(max_network_side)) {
++        resize_scale *= static_cast<float>(max_content_side) /
++                        std::max(1.0f, static_cast<float>(source_long) * resize_scale);
++    }
++
++    cv::Mat resized;
++    const cv::Mat *working_image = &image;
++    if (std::abs(resize_scale - 1.0f) > 0.001f) {
++        const int resized_cols = std::max(1, static_cast<int>(std::lround(source_cols * resize_scale)));
++        const int resized_rows = std::max(1, static_cast<int>(std::lround(source_rows * resize_scale)));
++        const int interpolation = resize_scale > 1.0f ? cv::INTER_CUBIC : cv::INTER_AREA;
++        cv::resize(image, resized, cv::Size(resized_cols, resized_rows), 0.0, 0.0, interpolation);
++        working_image = &resized;
++    }
++
++    // 2) Padding and stride-aligned resize. Use ceil rather than floor so a
++    // 46px-high strip does not get reduced to 32px after preprocessing.
+     cv::Mat pad_image;
+-    cv::copyMakeBorder(image, pad_image, padding, padding, padding, padding,
++    cv::copyMakeBorder(*working_image, pad_image, padding, padding, padding, padding,
+         cv::BORDER_CONSTANT | cv::BORDER_ISOLATED, cv::Scalar(255.0, 255.0, 255.0));
+ 
+-    // resize
+-    const int target_size = std::min(config_.max_side_len + 2 * padding,
+-        std::max(pad_image.rows, pad_image.cols));
+-
+-    int img_rows = pad_image.rows, img_cols = pad_image.cols;
+-    float ratio = static_cast<float>(target_size) / std::max(img_rows, img_cols);
+-    int rsz_rows = std::max(static_cast<int>(img_rows * ratio) / target_stride_ * target_stride_, target_stride_);
+-    int rsz_cols = std::max(static_cast<int>(img_cols * ratio) / target_stride_ * target_stride_, target_stride_);
+-    float ratio_rows = static_cast<float>(rsz_rows) / img_rows;
+-    float ratio_cols = static_cast<float>(rsz_cols) / img_cols;
++    const int img_rows = pad_image.rows;
++    const int img_cols = pad_image.cols;
++    const int longest_side = std::max(img_rows, img_cols);
++    const int target_size = std::min(max_network_side, longest_side);
++    const float ratio = static_cast<float>(target_size) / static_cast<float>(longest_side);
++
++    const auto stride_ceil = [](int value) {
++        return std::max(target_stride_, ((value + target_stride_ - 1) / target_stride_) * target_stride_);
++    };
++
++    int rsz_rows = stride_ceil(static_cast<int>(std::lround(img_rows * ratio)));
++    int rsz_cols = stride_ceil(static_cast<int>(std::lround(img_cols * ratio)));
++
++    // Keep the longest side within the aligned network limit. Recompute the
++    // short side from the same ratio, then round it up to the model stride.
++    if (std::max(rsz_rows, rsz_cols) > max_network_side) {
++        const float cap_ratio = static_cast<float>(max_network_side) /
++                                static_cast<float>(longest_side);
++        rsz_rows = stride_ceil(static_cast<int>(std::lround(img_rows * cap_ratio)));
++        rsz_cols = stride_ceil(static_cast<int>(std::lround(img_cols * cap_ratio)));
++        if (rsz_rows > max_network_side || rsz_cols > max_network_side) {
++            rsz_rows = std::min(rsz_rows, max_network_side);
++            rsz_cols = std::min(rsz_cols, max_network_side);
++        }
++    }
++
++    const float ratio_rows = static_cast<float>(rsz_rows) / static_cast<float>(img_rows);
++    const float ratio_cols = static_cast<float>(rsz_cols) / static_cast<float>(img_cols);
+ 
+-    PLOGD.printf("src_w(%d), src_h(%d), dst_w(%d), dst_h(%d), ratio_w(%f), ratio_h(%f)",
+-        img_cols, img_rows, rsz_cols, rsz_rows, ratio_cols, ratio_rows);
++    PLOGD.printf(
++        "src_w(%d), src_h(%d), adapt_scale(%f), pad_w(%d), pad_h(%d), dst_w(%d), dst_h(%d), ratio_w(%f), ratio_h(%f)",
++        source_cols, source_rows, resize_scale, img_cols, img_rows,
++        rsz_cols, rsz_rows, ratio_cols, ratio_rows);
+ 
+     ncnn::Mat blob = ncnn::Mat::from_pixels_resize(
+         pad_image.data, ncnn::Mat::PIXEL_BGR, img_cols, img_rows, rsz_cols, rsz_rows);
+-    
+-    pad_image.release(); // GOUIAOCR_RELEASE_PAD_IMAGE
++    pad_image.release();
++        // GOUIAOCR_RELEASE_PAD_IMAGE: existing release verified.
+ blob.substract_mean_normalize(mean_values_, norm_values_);
+ 
+-    // inference
+     ncnn::Extractor ex = net_->create_extractor();
+     ex.input("input", blob);
+-    blob.release(); // GOUIAOCR_RELEASE_BLOB
++    // GOUIAOCR_RELEASE_BLOB: existing release verified.
++
++    blob.release();
+ 
+     ncnn::Mat out;
+-    ex.extract("output", out);
++    if (ex.extract("output", out) != 0 || out.empty()) {
++        PLOGW << "DBNet inference returned an empty output";
++        return {};
++    }
+ 
+-    // binarization
+     const float denorm_values[1] = {255.0f};
+     out.substract_mean_normalize(0, denorm_values);
+ 
+     cv::Mat pred(out.h, out.w, CV_8UC1);
+     out.to_pixels(pred.data, ncnn::Mat::PIXEL_GRAY);
+-    cv::Mat bitmap = pred > static_cast<uint8_t>(config_.bitmap_thres * 255.0f);
+ 
+-    // get boxes from bitmap
+-    auto text_boxes = FindBoxesFromBitmap(pred, bitmap, img_rows, img_cols, ratio_rows, ratio_cols);
++    // 3) For automatically enlarged images use the proven small-text threshold
++    // pair. Normal-sized images retain the user's configured thresholds.
++    const bool auto_enlarged = resize_scale > 1.001f;
++    const float bitmap_threshold = auto_enlarged
++        ? std::min(config_.bitmap_thres, 0.10f)
++        : config_.bitmap_thres;
++    const float box_threshold = auto_enlarged
++        ? std::min(config_.box_thres, 0.25f)
++        : config_.box_thres;
++
++    cv::Mat bitmap = pred > static_cast<uint8_t>(
++        std::clamp(bitmap_threshold, 0.0f, 1.0f) * 255.0f
++    );
++
++    // GOUIAOCR_DBNET_CROSS_ARCH_DIAG
++    double pred_min = 0.0;
++    double pred_max = 0.0;
++    cv::minMaxLoc(pred, &pred_min, &pred_max);
++
++    const double pred_mean = cv::mean(pred)[0];
++    const int bitmap_pixels = cv::countNonZero(bitmap);
++
++    PLOGI.printf(
++        "[DBNET_DIAG] src=%dx%d resize=%.6f auto_enlarged=%d "
++        "network=%dx%d pred=%dx%d pred_min=%.2f pred_max=%.2f "
++        "pred_mean=%.4f bitmap_threshold=%.4f box_threshold=%.4f "
++        "bitmap_pixels=%d",
++        source_cols, source_rows, resize_scale, auto_enlarged ? 1 : 0,
++        rsz_cols, rsz_rows, pred.cols, pred.rows,
++        pred_min, pred_max, pred_mean,
++        bitmap_threshold, box_threshold, bitmap_pixels
++    );
++
++    auto text_boxes = FindBoxesFromBitmap(
++        pred, bitmap, img_rows, img_cols, ratio_rows, ratio_cols, box_threshold
++    );
++
++    PLOGI.printf(
++        "[DBNET_DIAG] final_boxes=%zu",
++        text_boxes.size()
++    );
++
++    // 4) Map detections from the resized working image back to the original
++    // source-image coordinate system. OCREngine will crop from the original.
++    if (std::abs(resize_scale - 1.0f) > 0.001f) {
++        const float inverse_scale = 1.0f / resize_scale;
++        for (auto &box : text_boxes) {
++            for (auto &point : box.points) {
++                point.x = std::clamp(
++                    static_cast<int>(std::lround(point.x * inverse_scale)),
++                    0, source_cols - 1);
++                point.y = std::clamp(
++                    static_cast<int>(std::lround(point.y * inverse_scale)),
++                    0, source_rows - 1);
++            }
++        }
++    }
+ 
+     return text_boxes;
+ }
+ 
+-std::vector<TextBox> DBNet::FindBoxesFromBitmap(const cv::Mat &pred, const cv::Mat &bitmap,
+-    const int img_rows, const int img_cols, const float ratio_rows, const float ratio_cols) const
+-{
++std::vector<TextBox> DBNet::FindBoxesFromBitmap(
++    const cv::Mat &pred,
++    const cv::Mat &bitmap,
++    const int img_rows,
++    const int img_cols,
++    const float ratio_rows,
++    const float ratio_cols,
++    const float box_threshold) const {
+     std::vector<std::vector<cv::Point>> contours;
+     cv::findContours(bitmap, contours, cv::RETR_LIST, cv::CHAIN_APPROX_SIMPLE);
+-    size_t num_contours = std::min(contours.size(), max_candidates_);
++    const size_t num_contours = std::min(contours.size(), max_candidates_);
++
++    PLOGI.printf(
++        "[DBNET_DIAG] contours=%zu candidates=%zu",
++        contours.size(), num_contours
++    );
+ 
+     std::vector<TextBox> text_boxes;
+-    for (size_t i = 0; i < num_contours; ++i)
+-    {
+-        if (contours[i].size() <= 2)
++    for (size_t i = 0; i < num_contours; ++i) {
++        if (contours[i].size() <= 2) {
+             continue;
++        }
+ 
+         cv::RotatedRect min_area_rect = cv::minAreaRect(contours[i]);
+-
+-        int long_side;
++        int long_side = 0;
+         auto min_boxes = GetMinBoxes(min_area_rect, long_side);
+-        if (long_side < min_size_)
++        if (long_side < min_size_) {
+             continue;
++        }
+ 
+-        float box_score = BoxScoreFast(min_boxes, pred);
+-        if (box_score < config_.box_thres)
++        const float box_score = BoxScoreFast(min_boxes, pred);
++        if (i < 20) {
++            PLOGI.printf(
++                "[DBNET_DIAG] candidate=%zu points=%zu long_side=%d "
++                "box_score=%.6f box_threshold=%.6f",
++                i, contours[i].size(), long_side,
++                box_score, box_threshold
++            );
++        }
++        if (box_score < box_threshold) {
+             continue;
++        }
+ 
+-        // unclip
+         cv::RotatedRect unclip_rect = Unclip(min_boxes, config_.unclip_ratio);
+-        if (unclip_rect.size.height <= 1.0f || unclip_rect.size.width <= 1.0f)
++        if (unclip_rect.size.height <= 1.0f || unclip_rect.size.width <= 1.0f) {
+             continue;
++        }
+ 
+         min_boxes = GetMinBoxes(unclip_rect, long_side);
+-        if (long_side < min_size_ + 2)
++        if (long_side < min_size_ + 2) {
+             continue;
++        }
+ 
+         std::vector<cv::Point> text_points;
+-        for (size_t j = 0; j < min_boxes.size(); ++j)
+-        {
+-            int x = std::clamp(static_cast<int>(min_boxes[j].x / ratio_cols) - config_.padding,
++        for (size_t j = 0; j < min_boxes.size(); ++j) {
++            const int x = std::clamp(
++                static_cast<int>(min_boxes[j].x / ratio_cols) - config_.padding,
+                 0, img_cols - 2 * config_.padding - 1);
+-            int y = std::clamp(static_cast<int>(min_boxes[j].y / ratio_rows) - config_.padding,
++            const int y = std::clamp(
++                static_cast<int>(min_boxes[j].y / ratio_rows) - config_.padding,
+                 0, img_rows - 2 * config_.padding - 1);
+             text_points.emplace_back(cv::Point{x, y});
+         }
+         text_boxes.emplace_back(TextBox{std::move(text_points), box_score});
+     }
+-    std::reverse(text_boxes.begin(), text_boxes.end());
+ 
++    std::reverse(text_boxes.begin(), text_boxes.end());
+     return text_boxes;
+ }
+ 
+-}   // namespace OCR
+\ No newline at end of file
++} // namespace OCR

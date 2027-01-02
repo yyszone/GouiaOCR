@@ -28,6 +28,11 @@ SRC="$UPSTREAM/src"
 GOUIAOCR_UPSTREAM_SRC="$SRC" bash "$ROOT/scripts/patch_opencv_compat.sh"
 GOUIAOCR_UPSTREAM_SRC="$SRC" bash "$ROOT/scripts/patch_memory_mode.sh"
 GOUIAOCR_UPSTREAM_SRC="$SRC" bash "$ROOT/scripts/patch_performance_memory.sh"
+GOUIAOCR_UPSTREAM_SRC="$SRC" bash "$ROOT/scripts/patch_dbnet.sh"
+
+# Verify the expected DBNet implementation before starting compilation.
+grep -q 'GOUIAOCR_DBNET_CROSS_ARCH_DIAG' "$SRC/db_net.cpp"
+grep -q 'min_input_short_side_{128}' "$SRC/db_net.h"
 
 if [[ ! -f "$DEPS/lib/cmake/ncnn/ncnnConfig.cmake" && ! -f "$DEPS/lib/cmake/ncnn/ncnn-config.cmake" ]]; then
   echo "[GouiaOCR] Building ncnn $NCNN_TAG (CPU + OpenMP, Vulkan disabled)..."
@@ -92,6 +97,13 @@ cmake -S "$UPSTREAM" -B "$UPSTREAM/build-gouia" \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_PREFIX_PATH="$DEPS"
 cmake --build "$UPSTREAM/build-gouia" --target gouiaocr-ncnn-worker --parallel "$JOBS"
+
+# Ensure the diagnostic code was compiled into this architecture's worker.
+if ! grep -aFq '[DBNET_DIAG]' "$ROOT/bin/gouiaocr-ncnn-worker"; then
+  echo "[GouiaOCR] ERROR: DBNET_DIAG missing from compiled worker." >&2
+  exit 1
+fi
+echo "[GouiaOCR] Worker DBNet diagnostic marker verified."
 
 # Bundle the complete non-glibc shared-library dependency closure. This includes
 # OpenCV and its codec/transitive libraries, ncnn, OpenMP, libstdc++ and libgcc.
