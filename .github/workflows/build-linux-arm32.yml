@@ -179,6 +179,21 @@ jobs:
 
           grep -Eq '^\./bin/gouiaocr-models.tar.gz$|^bin/gouiaocr-models.tar.gz$' \
             dist/arm32-package-files.txt
+          
+          grep -Eq '^\./bin/VERSION$|^bin/VERSION$' \
+            dist/arm32-package-files.txt
+
+          grep -Eq '^\./bin/BUILD_INFO.txt$|^bin/BUILD_INFO.txt$' \
+            dist/arm32-package-files.txt
+
+          echo "===== 检查 Runtime 版本信息 ====="
+
+          tar -xOzf "$ARCHIVE" ./bin/VERSION
+
+          tar -xOzf "$ARCHIVE" ./bin/BUILD_INFO.txt
+
+          tar -xOzf "$ARCHIVE" ./bin/BUILD_INFO.txt \
+            | grep -q '^Platform: linux-arm32$'
 
           grep -Eq '^\./bin/lib/|^bin/lib/' \
             dist/arm32-package-files.txt

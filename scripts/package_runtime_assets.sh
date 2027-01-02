@@ -22,8 +22,22 @@ cp "$WORKER" "$OUT_DIR/gouiaocr-ncnn-worker"
 cp "$MODEL_BUNDLE" "$OUT_DIR/gouiaocr-models.tar.gz"
 chmod 0755 "$OUT_DIR/gouiaocr-ncnn-worker"
 # Runtime 版本：由 Makefile 传入同一 Git 提交的 UTC 时间
+# Runtime 版本信息
 RUNTIME_VERSION="${GOUIAOCR_RUNTIME_VERSION:-unknown}"
+GIT_VERSION="${GOUIAOCR_GIT_VERSION:-unknown}"
+GIT_COMMIT="${GOUIAOCR_GIT_COMMIT:-unknown}"
+BUILD_TIME="${GOUIAOCR_BUILD_TIME:-unknown}"
+
 printf '%s\n' "$RUNTIME_VERSION" > "$OUT_DIR/VERSION"
+
+cat > "$OUT_DIR/BUILD_INFO.txt" <<INFO
+GouiaOCR Runtime Build Information
+Runtime-Version: $RUNTIME_VERSION
+Git-Version: $GIT_VERSION
+Git-Commit: $GIT_COMMIT
+Build-Time: $BUILD_TIME
+Platform: $TARGET
+INFO
 
 if [[ "$TARGET" == linux-* ]]; then
   mkdir -p "$OUT_DIR/lib"
@@ -53,7 +67,19 @@ fi
 cat > "$OUT_ROOT/README-OCR-RUNTIME.txt" <<TXT
 GouiaOCR native runtime for $TARGET
 
+Runtime-Version: $RUNTIME_VERSION
+Git-Version: $GIT_VERSION
+Git-Commit: $GIT_COMMIT
+Build-Time: $BUILD_TIME
+Platform: $TARGET
+
+Version information:
+  bin/VERSION
+  bin/BUILD_INFO.txt
+
 Extract this archive at the Gouia application root. It installs:
+  bin/VERSION
+  bin/BUILD_INFO.txt
   bin/gouiaocr-ncnn-worker
   bin/gouiaocr-models.tar.gz
   bin/lib/* (Linux private runtime dependencies)

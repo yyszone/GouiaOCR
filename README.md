@@ -645,3 +645,23 @@ Gouia 更新程序根据当前设备平台读取对应 Manifest，下载压缩�
 OCR 运行包更新后，Worker 文件和动态库会被替换。
 
 如果 Gouia 已经启动了常驻 OCR Worker，需要重启 Gouia 服务，让新 Worker 进程生效。
+
+
+### 11. 版本
+- 如果你想把当前代码正式发布为 v1.3.4，建议这样操作：
+```bash
+cd ~/GouiaOCR
+
+# 确认工作区干净
+git status
+
+# 创建新版本标签
+git tag -a v1.3.4 -m "GouiaOCR v1.3.4"
+
+# 查看版本
+git describe --tags --always
+
+# 推送提交和标签
+git push origin HEAD
+git push origin v1.3.4
+```

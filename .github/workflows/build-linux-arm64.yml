@@ -255,6 +255,26 @@ jobs:
 
           grep -Eq '(^|/)README-OCR-RUNTIME.txt$' \
             "$RUNNER_TEMP/archive-list.txt"
+          echo
+          echo "========== 检查 Runtime 版本信息 =========="
+
+          grep -Eq '^\./bin/VERSION$|^bin/VERSION$' \
+            "$RUNNER_TEMP/archive-list.txt"
+
+          grep -Eq '^\./bin/BUILD_INFO.txt$|^bin/BUILD_INFO.txt$' \
+            "$RUNNER_TEMP/archive-list.txt"
+
+          echo "===== VERSION ====="
+          tar -xOzf "$ARCHIVE" ./bin/VERSION
+
+          echo
+          echo "===== BUILD_INFO.txt ====="
+          tar -xOzf "$ARCHIVE" ./bin/BUILD_INFO.txt
+
+          tar -xOzf "$ARCHIVE" ./bin/BUILD_INFO.txt \
+            | grep -q '^Platform: linux-arm64$'
+
+          echo "PASS: ARM64 Runtime 版本信息正确"
 
       # 8. 验证最终压缩包
       - name: Verify final ARM64 archive
@@ -282,6 +302,26 @@ jobs:
           echo "========== 解压最终包 =========="
 
           tar -xzf "$ARCHIVE" -C "$EXTRACT"
+          echo
+          echo "========== 检查最终解压文件 =========="
+
+          test -s "$EXTRACT/bin/gouiaocr-ncnn-worker"
+          test -s "$EXTRACT/bin/gouiaocr-models.tar.gz"
+          test -s "$EXTRACT/bin/VERSION"
+          test -s "$EXTRACT/bin/BUILD_INFO.txt"
+
+          echo "===== VERSION ====="
+          cat "$EXTRACT/bin/VERSION"
+
+          echo
+          echo "===== BUILD_INFO.txt ====="
+          cat "$EXTRACT/bin/BUILD_INFO.txt"
+
+          grep -q '^Platform: linux-arm64$' \
+            "$EXTRACT/bin/BUILD_INFO.txt"
+
+          echo
+          echo "PASS: ARM64 Runtime 最终验证成功"
 
           WORKER="$EXTRACT/bin/gouiaocr-ncnn-worker"
           MODEL_ARCHIVE="$EXTRACT/bin/gouiaocr-models.tar.gz"
