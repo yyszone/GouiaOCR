@@ -47,6 +47,7 @@ endif
 
 VERSION ?= $(shell date +%Y%m%d-%H%M%S)
 # Runtime 版本：使用 Git 最后一次提交时间，跨架构保持一致
+# Runtime 版本信息：所有架构使用同一 Git 提交信息
 OCR_RUNTIME_VERSION := $(shell \
 	ts=$$(git -C "$(ROOT)" log -1 --format=%ct 2>/dev/null); \
 	if [ -n "$$ts" ]; then \
@@ -54,6 +55,11 @@ OCR_RUNTIME_VERSION := $(shell \
 	else \
 		echo "unknown"; \
 	fi)
+
+OCR_GIT_VERSION := $(shell git -C "$(ROOT)" describe --tags --always --dirty 2>/dev/null || echo unknown)
+OCR_GIT_COMMIT := $(shell git -C "$(ROOT)" rev-parse --short HEAD 2>/dev/null || echo unknown)
+OCR_BUILD_TIME := $(shell date -u '+%Y-%m-%d %H:%M:%S UTC')
+
 UPLOAD_STATE_DIR := .upload-state
 
 # 默认上传平台
@@ -278,13 +284,32 @@ NATIVE_WORKER ?=
 NATIVE_RUNTIME_DIR ?=
 
 package-linux-amd64: build-go-linux-amd64 models native model-bundle
-	GOUIAOCR_TARGET=linux-amd64 GOUIAOCR_GOOS=linux GOUIAOCR_GO_BINARY=$(ROOT)/dist/go/linux-amd64/gouiaocr GOUIAOCR_NATIVE_WORKER=$(ROOT)/bin/gouiaocr-ncnn-worker GOUIAOCR_NATIVE_RUNTIME_DIR=$(ROOT)/bin/lib GOUIAOCR_MODEL_DIR=$(ROOT)/$(MODEL_DIR) bash scripts/package_target.sh
-
+		GOUIAOCR_TARGET=linux-amd64 \
+		GOUIAOCR_NATIVE_WORKER="$(ROOT)/bin/gouiaocr-ncnn-worker" \
+		GOUIAOCR_NATIVE_RUNTIME_DIR="$(ROOT)/bin/lib" \
+		GOUIAOCR_RUNTIME_VERSION="$(OCR_RUNTIME_VERSION)" \
+		GOUIAOCR_GIT_VERSION="$(OCR_GIT_VERSION)" \
+		GOUIAOCR_GIT_COMMIT="$(OCR_GIT_COMMIT)" \
+		GOUIAOCR_BUILD_TIME="$(OCR_BUILD_TIME)" \
+		bash scripts/package_runtime_assets.sh; \
 package-linux-arm64: build-go-linux-arm64 models model-bundle
-	GOUIAOCR_TARGET=linux-arm64 GOUIAOCR_GOOS=linux GOUIAOCR_GO_BINARY=$(ROOT)/dist/go/linux-arm64/gouiaocr GOUIAOCR_NATIVE_WORKER="$(if $(NATIVE_WORKER),$(NATIVE_WORKER),$(ROOT)/native/out/linux-arm64/gouiaocr-ncnn-worker)" GOUIAOCR_NATIVE_RUNTIME_DIR="$(NATIVE_RUNTIME_DIR)" GOUIAOCR_MODEL_DIR=$(ROOT)/$(MODEL_DIR) bash scripts/package_target.sh
-
+		GOUIAOCR_TARGET=linux-arm64 \
+		GOUIAOCR_NATIVE_WORKER="$(NATIVE_WORKER)" \
+		GOUIAOCR_NATIVE_RUNTIME_DIR="$(NATIVE_RUNTIME_DIR)" \
+		GOUIAOCR_RUNTIME_VERSION="$(OCR_RUNTIME_VERSION)" \
+		GOUIAOCR_GIT_VERSION="$(OCR_GIT_VERSION)" \
+		GOUIAOCR_GIT_COMMIT="$(OCR_GIT_COMMIT)" \
+		GOUIAOCR_BUILD_TIME="$(OCR_BUILD_TIME)" \
+		bash scripts/package_runtime_assets.sh
 package-linux-arm32: build-go-linux-arm32 models model-bundle
-	GOUIAOCR_TARGET=linux-arm32 GOUIAOCR_GOOS=linux GOUIAOCR_GO_BINARY=$(ROOT)/dist/go/linux-arm32/gouiaocr GOUIAOCR_NATIVE_WORKER="$(if $(NATIVE_WORKER),$(NATIVE_WORKER),$(ROOT)/native/out/linux-arm32/gouiaocr-ncnn-worker)" GOUIAOCR_NATIVE_RUNTIME_DIR="$(NATIVE_RUNTIME_DIR)" GOUIAOCR_MODEL_DIR=$(ROOT)/$(MODEL_DIR) bash scripts/package_target.sh
+		GOUIAOCR_TARGET=linux-arm32 \
+		GOUIAOCR_NATIVE_WORKER="$$WORKER_PATH" \
+		GOUIAOCR_NATIVE_RUNTIME_DIR="$$RUNTIME_PATH" \
+		GOUIAOCR_RUNTIME_VERSION="$(OCR_RUNTIME_VERSION)" \
+		GOUIAOCR_GIT_VERSION="$(OCR_GIT_VERSION)" \
+		GOUIAOCR_GIT_COMMIT="$(OCR_GIT_COMMIT)" \
+		GOUIAOCR_BUILD_TIME="$(OCR_BUILD_TIME)" \
+		bash scripts/package_runtime_assets.sh
 
 package-windows-amd64: build-go-windows-amd64 models model-bundle
 	GOUIAOCR_TARGET=windows-amd64 GOUIAOCR_GOOS=windows GOUIAOCR_GO_BINARY=$(ROOT)/dist/go/windows-amd64/gouiaocr.exe GOUIAOCR_NATIVE_WORKER="$(if $(NATIVE_WORKER),$(NATIVE_WORKER),$(ROOT)/native/out/windows-amd64/gouiaocr-ncnn-worker.exe)" GOUIAOCR_NATIVE_RUNTIME_DIR="$(NATIVE_RUNTIME_DIR)" GOUIAOCR_MODEL_DIR=$(ROOT)/$(MODEL_DIR) bash scripts/package_target.sh
@@ -303,6 +328,10 @@ runtime-linux-amd64: models native model-bundle
 	GOUIAOCR_TARGET=linux-amd64 \
 	GOUIAOCR_NATIVE_WORKER="$(ROOT)/bin/gouiaocr-ncnn-worker" \
 	GOUIAOCR_NATIVE_RUNTIME_DIR="$(ROOT)/bin/lib" \
+	GOUIAOCR_RUNTIME_VERSION="$(OCR_RUNTIME_VERSION)" \
+	GOUIAOCR_GIT_VERSION="$(OCR_GIT_VERSION)" \
+	GOUIAOCR_GIT_COMMIT="$(OCR_GIT_COMMIT)" \
+	GOUIAOCR_BUILD_TIME="$(OCR_BUILD_TIME)" \
 	bash scripts/package_runtime_assets.sh; \
 	PACKAGE="$(RUNTIME_PACKAGE_DIR)/gouiaocr-runtime-linux-amd64.tar.gz"; \
 	test -s "$$PACKAGE"; \
@@ -315,7 +344,14 @@ runtime-linux-amd64: models native model-bundle
 
 runtime-linux-arm64: models model-bundle
 	@test -n "$(NATIVE_WORKER)" -a -n "$(NATIVE_RUNTIME_DIR)" || { echo 'ARM64 requires NATIVE_WORKER and NATIVE_RUNTIME_DIR for the ARM64 C++ worker/runtime.' >&2; exit 2; }
-	GOUIAOCR_TARGET=linux-arm64 GOUIAOCR_NATIVE_WORKER="$(NATIVE_WORKER)" GOUIAOCR_NATIVE_RUNTIME_DIR="$(NATIVE_RUNTIME_DIR)" bash scripts/package_runtime_assets.sh
+	GOUIAOCR_TARGET=linux-arm64 \
+	GOUIAOCR_NATIVE_WORKER="$(NATIVE_WORKER)" \
+	GOUIAOCR_NATIVE_RUNTIME_DIR="$(NATIVE_RUNTIME_DIR)" \
+	GOUIAOCR_RUNTIME_VERSION="$(OCR_RUNTIME_VERSION)" \
+	GOUIAOCR_GIT_VERSION="$(OCR_GIT_VERSION)" \
+	GOUIAOCR_GIT_COMMIT="$(OCR_GIT_COMMIT)" \
+	GOUIAOCR_BUILD_TIME="$(OCR_BUILD_TIME)" \
+	bash scripts/package_runtime_assets.sh
 
 runtime-linux-arm32: models model-bundle
 	@if [[ -z "$(NATIVE_WORKER)" ]]; then \
@@ -331,7 +367,14 @@ runtime-linux-arm32: models model-bundle
 		test -n "$(NATIVE_RUNTIME_DIR)" || { echo 'When NATIVE_WORKER is supplied, NATIVE_RUNTIME_DIR must point to ARM32 shared libraries.' >&2; exit 2; }; \
 		WORKER_PATH="$(NATIVE_WORKER)"; RUNTIME_PATH="$(NATIVE_RUNTIME_DIR)"; \
 	fi; \
-	GOUIAOCR_TARGET=linux-arm32 GOUIAOCR_NATIVE_WORKER="$$WORKER_PATH" GOUIAOCR_NATIVE_RUNTIME_DIR="$$RUNTIME_PATH" bash scripts/package_runtime_assets.sh
+	GOUIAOCR_TARGET=linux-arm32 \
+	GOUIAOCR_NATIVE_WORKER="$$WORKER_PATH" \
+	GOUIAOCR_NATIVE_RUNTIME_DIR="$$RUNTIME_PATH" \
+	GOUIAOCR_RUNTIME_VERSION="$(OCR_RUNTIME_VERSION)" \
+	GOUIAOCR_GIT_VERSION="$(OCR_GIT_VERSION)" \
+	GOUIAOCR_GIT_COMMIT="$(OCR_GIT_COMMIT)" \
+	GOUIAOCR_BUILD_TIME="$(OCR_BUILD_TIME)" \
+	bash scripts/package_runtime_assets.sh
 
 # ============================================================
 # 运行时包结构检查
